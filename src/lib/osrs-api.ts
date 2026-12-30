@@ -1,7 +1,9 @@
 import { db } from "@/lib/db";
 import {
+  diagnoseExcludedItems,
   evaluateDatabaseFallback,
   evaluateMarketOpportunities,
+  type ExcludedItemDiagnosis,
   type FlipOpportunity,
   type MarketResponse,
   type PricePoint,
@@ -25,9 +27,18 @@ const MAX_RISKY_ITEMS_IN_RESPONSE = 250;
 export const getWikiUserAgent = (): string =>
   process.env.RS_WIKI_USER_AGENT?.trim() || "GE Scout - OSRS flipping dashboard";
 
+type RawMarketState = {
+  mapping: WikiMappingItem[];
+  latest: Record<string, WikiLatestEntry>;
+  oneHour: Record<string, WikiWindowEntry>;
+  twentyFourHour: Record<string, WikiWindowEntry>;
+  fetchedAtMs: number;
+};
+
 type ServerCacheState = {
   mapping?: { data: WikiMappingItem[]; expiresAt: number };
   market?: { data: MarketResponse; expiresAt: number; fetchedAtMs: number };
+  rawMarket?: RawMarketState;
   lastSnapshotPersistedAt?: number;
   inFlightMapping?: Promise<WikiMappingItem[]>;
   inFlightMarket?: Promise<MarketResponse>;
@@ -44,6 +55,7 @@ if (!globalForOsrsCache.__osrsMarketCache) {
 export const clearOsrsMarketCache = (): void => {
   delete cache.mapping;
   delete cache.market;
+  delete cache.rawMarket;
   delete cache.lastSnapshotPersistedAt;
   delete cache.inFlightMapping;
   delete cache.inFlightMarket;
@@ -210,11 +222,23 @@ export const getMarketSnapshot = async (options?: {
       ]);
 
       const fetchedAtMs = Date.now();
+      const latestData = latestRes.data ?? {};
+      const oneHourData = oneHourRes.data ?? {};
+      const twentyFourHourData = twentyFourHourRes.data ?? {};
+
+      cache.rawMarket = {
+        mapping,
+        latest: latestData,
+        oneHour: oneHourData,
+        twentyFourHour: twentyFourHourData,
+        fetchedAtMs,
+      };
+
       const evaluated = evaluateMarketOpportunities({
         mapping,
-        latest: latestRes.data ?? {},
-        oneHour: oneHourRes.data ?? {},
-        twentyFourHour: twentyFourHourRes.data ?? {},
+        latest: latestData,
+        oneHour: oneHourData,
+        twentyFourHour: twentyFourHourData,
         nowMs: fetchedAtMs,
       });
 
@@ -300,6 +324,33 @@ export const parseTimeframe = (value: string | null): Timeframe => {
     return value;
   }
   return "6h";
+};
+
+export const lookupExcludedItems = async (
+  query: string,
+  limit = 5,
+): Promise<ExcludedItemDiagnosis[]> => {
+  if (query.trim().length < 2) {
+    return [];
+  }
+
+  if (!cache.rawMarket) {
+    await getMarketSnapshot();
+  }
+
+  if (!cache.rawMarket) {
+    return [];
+  }
+
+  return diagnoseExcludedItems({
+    query,
+    mapping: cache.rawMarket.mapping,
+    latest: cache.rawMarket.latest,
+    oneHour: cache.rawMarket.oneHour,
+    twentyFourHour: cache.rawMarket.twentyFourHour,
+    nowMs: Date.now(),
+    limit,
+  });
 };
 
 export const getItemPriceHistory = async (
