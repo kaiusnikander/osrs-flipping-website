@@ -15,6 +15,7 @@ vi.mock("@/lib/db", () => ({
 import { db } from "@/lib/db";
 import { GET as getItems } from "@/app/api/items/route";
 import { GET as getItemHistory } from "@/app/api/items/[id]/route";
+import { GET as lookupItems } from "@/app/api/items/lookup/route";
 
 const buildHealthyMarketFetch = (
   mapping: Array<{ id: number; name: string; members: boolean; limit: number }>,
@@ -319,5 +320,75 @@ describe("GET /api/items/[id]", () => {
     const bodyDefault = await responseDefault.json();
     expect(bodyDefault.timeframe).toBe("6h");
     expect(bodyDefault.points).toHaveLength(2);
+  });
+});
+
+describe("GET /api/items/lookup", () => {
+  beforeEach(() => {
+    clearOsrsMarketCache();
+    vi.clearAllMocks();
+    vi.mocked(db.$transaction).mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("returns empty matches for queries shorter than 2 characters", async () => {
+    const response = await lookupItems(new Request("http://localhost:3000/api/items/lookup?q=a"));
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.matches).toEqual([]);
+  });
+
+  it("diagnoses excluded items from the cached raw market payload", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const mockFetch = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.endsWith("/mapping")) {
+        return new Response(
+          JSON.stringify([
+            { id: 20997, name: "Twisted bow", members: true, limit: 8, icon: "Twisted bow.png" },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/latest")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              "20997": {
+                low: 1_600_000_000,
+                lowTime: nowSec - 60,
+                high: 1_602_000_000,
+                highTime: nowSec - 60,
+              },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/1h") || url.endsWith("/24h")) {
+        return new Response(JSON.stringify({ data: {} }), { status: 200 });
+      }
+      return new Response("Not found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    // First lookup hydrates cache; second lookup reuses rawMarket with 0 extra fetches
+    const first = await lookupItems(
+      new Request("http://localhost:3000/api/items/lookup?q=twisted"),
+    );
+    expect(first.status).toBe(200);
+    const firstBody = await first.json();
+    expect(firstBody.matches).toHaveLength(1);
+    expect(firstBody.matches[0].name).toBe("Twisted bow");
+    expect(firstBody.matches[0].reason).toContain("Negative margin");
+
+    const second = await lookupItems(
+      new Request("http://localhost:3000/api/items/lookup?q=bow"),
+    );
+    expect(second.status).toBe(200);
+    expect(mockFetch).toHaveBeenCalledTimes(4);
   });
 });
