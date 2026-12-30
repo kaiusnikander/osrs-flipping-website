@@ -62,12 +62,8 @@ export const Dashboard = ({ initialData }: DashboardProps) => {
 
   const selectedItem = useMemo(() => {
     if (!displayedItems.length) return null;
-    return (
-      displayedItems.find((item) => item.id === selectedItemId) ??
-      market.items.find((item) => item.id === selectedItemId) ??
-      displayedItems[0]
-    );
-  }, [displayedItems, market.items, selectedItemId]);
+    return displayedItems.find((item) => item.id === selectedItemId) ?? displayedItems[0];
+  }, [displayedItems, selectedItemId]);
 
   const activeItemId = selectedItem?.id ?? null;
   const chartRequestKey = activeItemId !== null ? `${activeItemId}:${timeframe}` : null;
@@ -163,7 +159,9 @@ export const Dashboard = ({ initialData }: DashboardProps) => {
           />
           <span>{market.source === "live" ? "LIVE WIKI DATA" : "DATABASE FALLBACK"}</span>
           <span className="hidden h-3.5 w-px bg-[#2e3b34] sm:inline-block" />
-          <span className="hidden sm:inline">Updated {lastUpdatedLabel}</span>
+          <span className="hidden sm:inline" suppressHydrationWarning>
+            Updated {lastUpdatedLabel}
+          </span>
         </div>
       </header>
 

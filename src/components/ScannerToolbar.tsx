@@ -82,6 +82,7 @@ export const ScannerToolbar = ({
               <button
                 key={option.value}
                 type="button"
+                aria-pressed={membership === option.value}
                 onClick={() => onMembershipChange(option.value)}
                 className={`cursor-pointer px-3 py-2 text-xs transition-colors ${
                   membership === option.value
@@ -100,6 +101,7 @@ export const ScannerToolbar = ({
             <button
               key={option.value}
               type="button"
+              aria-pressed={sortBy === option.value}
               onClick={() => onSortChange(option.value)}
               className={`cursor-pointer border px-3.5 py-2.5 text-xs transition-colors ${
                 sortBy === option.value
@@ -122,6 +124,7 @@ export const ScannerToolbar = ({
               <button
                 key={preset.label}
                 type="button"
+                aria-pressed={active}
                 onClick={() => onBudgetInputChange(preset.value)}
                 className={`cursor-pointer border px-2.5 py-1 transition-colors ${
                   active
@@ -139,12 +142,19 @@ export const ScannerToolbar = ({
             onChange={(event) => onBudgetInputChange(event.target.value)}
             placeholder="Custom (e.g. 25m)"
             aria-label="Custom cash budget in GP"
+            aria-invalid={isInvalidBudget}
+            aria-describedby={isInvalidBudget ? "budget-input-hint" : undefined}
             className={`w-36 border bg-[#17201b] px-2.5 py-1 text-xs text-[#e8f0eb] placeholder-[#6d7d75] outline-none ${
               isInvalidBudget
                 ? "border-[#f06d6d]"
                 : "border-[#2e3b34] focus:border-[#36d982]"
             }`}
           />
+          {isInvalidBudget && (
+            <span id="budget-input-hint" role="alert" className="text-[11px] text-[#f06d6d]">
+              Use e.g. 5m, 500k, or 10000000
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-4">

@@ -91,7 +91,8 @@ export const OpportunitiesTable = ({
                       onSelectItem(item);
                     }
                   }}
-                  aria-selected={isSelected}
+                  aria-current={isSelected ? "true" : undefined}
+                  data-selected={isSelected ? "true" : undefined}
                   className={`cursor-pointer border-b border-[#2e3b34] transition-colors outline-none focus-visible:bg-[#1f3027] ${
                     isSelected ? "bg-[#192820]" : "hover:bg-[#17211c]"
                   }`}

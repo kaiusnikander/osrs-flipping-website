@@ -18,11 +18,45 @@ type PriceChartProps = {
   error: string | null;
 };
 
-const WIDTH = 900;
+const SVG_WIDTH = 820;
 const HEIGHT = 260;
-const PADDING_LEFT = 76;
-const PADDING_RIGHT = 20;
+const PADDING_LEFT = 12;
+const PADDING_RIGHT = 16;
 const PADDING_Y = 22;
+
+type Coord = { x: number; y: number };
+type SeriesGeometry = {
+  segments: string[];
+  isolatedPoints: Coord[];
+};
+
+const buildSeriesGeometry = (coords: Array<Coord | null>): SeriesGeometry => {
+  const segments: string[] = [];
+  const isolatedPoints: Coord[] = [];
+  let currentRun: Coord[] = [];
+
+  const flushRun = () => {
+    if (currentRun.length >= 2) {
+      segments.push(
+        currentRun.map((pt) => `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(" "),
+      );
+    } else if (currentRun.length === 1) {
+      isolatedPoints.push(currentRun[0]);
+    }
+    currentRun = [];
+  };
+
+  for (const coord of coords) {
+    if (coord) {
+      currentRun.push(coord);
+    } else {
+      flushRun();
+    }
+  }
+  flushRun();
+
+  return { segments, isolatedPoints };
+};
 
 const TIMEFRAMES: Array<{ value: Timeframe; label: string }> = [
   { value: "6h", label: "6H" },
@@ -80,52 +114,62 @@ export const PriceChart = ({
       return null;
     }
 
-    const min = Math.min(...values);
-    const max = Math.max(...values);
-    const range = max - min || Math.max(max * 0.02, 1);
-    const plotWidth = WIDTH - PADDING_LEFT - PADDING_RIGHT;
+    const rawMin = Math.min(...values);
+    const rawMax = Math.max(...values);
+    const flatPad = rawMax === rawMin ? Math.max(Math.round(rawMax * 0.01), 1) : 0;
+    const domainMin = Math.max(0, rawMin - flatPad);
+    const domainMax = rawMax + flatPad;
+    const range = domainMax - domainMin || 1;
+    const plotWidth = SVG_WIDTH - PADDING_LEFT - PADDING_RIGHT;
     const plotHeight = HEIGHT - PADDING_Y * 2;
     const divisor = Math.max(points.length - 1, 1);
 
-    const toCoord = (value: number, index: number) => ({
-      x: PADDING_LEFT + (index / divisor) * plotWidth,
-      y: HEIGHT - PADDING_Y - ((value - min) / range) * plotHeight,
+    const toX = (index: number) =>
+      points.length === 1
+        ? PADDING_LEFT + plotWidth / 2
+        : PADDING_LEFT + (index / divisor) * plotWidth;
+
+    const toCoord = (value: number, index: number): Coord => ({
+      x: toX(index),
+      y: HEIGHT - PADDING_Y - ((value - domainMin) / range) * plotHeight,
     });
 
     const chartPoints = points.map((point, index) => {
-      const x = PADDING_LEFT + (index / divisor) * plotWidth;
+      const x = toX(index);
+      const validHigh =
+        point.avgHighPrice !== null && Number.isFinite(point.avgHighPrice)
+          ? point.avgHighPrice
+          : null;
+      const validLow =
+        point.avgLowPrice !== null && Number.isFinite(point.avgLowPrice)
+          ? point.avgLowPrice
+          : null;
+
       return {
         timestamp: point.timestamp,
         x,
-        high: point.avgHighPrice !== null ? toCoord(point.avgHighPrice, index) : null,
-        low: point.avgLowPrice !== null ? toCoord(point.avgLowPrice, index) : null,
-        highPrice: point.avgHighPrice,
-        lowPrice: point.avgLowPrice,
+        high: validHigh !== null ? toCoord(validHigh, index) : null,
+        low: validLow !== null ? toCoord(validLow, index) : null,
+        highPrice: validHigh,
+        lowPrice: validLow,
       };
     });
 
-    const highPolyline = chartPoints
-      .map((point) => (point.high ? `${point.high.x.toFixed(1)},${point.high.y.toFixed(1)}` : null))
-      .filter(Boolean)
-      .join(" ");
-
-    const lowPolyline = chartPoints
-      .map((point) => (point.low ? `${point.low.x.toFixed(1)},${point.low.y.toFixed(1)}` : null))
-      .filter(Boolean)
-      .join(" ");
+    const highSeries = buildSeriesGeometry(chartPoints.map((point) => point.high));
+    const lowSeries = buildSeriesGeometry(chartPoints.map((point) => point.low));
 
     const yTicks = [0, 1, 2, 3, 4].map((step) => {
       const ratio = step / 4;
       return {
         y: PADDING_Y + ratio * plotHeight,
-        price: max - ratio * (max - min),
+        price: domainMax - ratio * (domainMax - domainMin),
       };
     });
 
     return {
       chartPoints,
-      highPolyline,
-      lowPolyline,
+      highSeries,
+      lowSeries,
       yTicks,
       firstTimestamp: points[0].timestamp,
       lastTimestamp: points[points.length - 1].timestamp,
@@ -138,17 +182,32 @@ export const PriceChart = ({
       : null;
   const hoveredPoint = activeIndex !== null && geometry ? geometry.chartPoints[activeIndex] : null;
 
-  const handleMouseMove = (event: React.MouseEvent<SVGSVGElement>) => {
+  const updateHoverFromClientX = (clientX: number, svg: SVGSVGElement) => {
     if (!geometry || !geometry.chartPoints.length) return;
-    const rect = event.currentTarget.getBoundingClientRect();
+    const rect = svg.getBoundingClientRect();
     if (rect.width <= 0) return;
 
-    const pointerX = ((event.clientX - rect.left) / rect.width) * WIDTH;
-    const plotWidth = WIDTH - PADDING_LEFT - PADDING_RIGHT;
+    const pointerX = ((clientX - rect.left) / rect.width) * SVG_WIDTH;
+    const plotWidth = SVG_WIDTH - PADDING_LEFT - PADDING_RIGHT;
     const clampedRatio = Math.min(Math.max((pointerX - PADDING_LEFT) / plotWidth, 0), 1);
     const nearestIndex = Math.round(clampedRatio * (geometry.chartPoints.length - 1));
     setHoveredIndex(nearestIndex);
   };
+
+  const handleMouseMove = (event: React.MouseEvent<SVGSVGElement>) => {
+    updateHoverFromClientX(event.clientX, event.currentTarget);
+  };
+
+  const handleTouch = (event: React.TouchEvent<SVGSVGElement>) => {
+    const touch = event.touches[0];
+    if (!touch) return;
+    updateHoverFromClientX(touch.clientX, event.currentTarget);
+  };
+
+  const hoveredAnchorY = hoveredPoint
+    ? hoveredPoint.high?.y ?? hoveredPoint.low?.y ?? PADDING_Y
+    : PADDING_Y;
+  const flipTooltipBelow = hoveredAnchorY < HEIGHT * 0.45;
 
   return (
     <section
@@ -202,6 +261,7 @@ export const PriceChart = ({
               <button
                 key={option.value}
                 type="button"
+                aria-pressed={timeframe === option.value}
                 onClick={() => onTimeframeChange(option.value)}
                 className={`cursor-pointer px-2.5 py-1 text-xs transition-colors ${
                   timeframe === option.value
@@ -230,120 +290,179 @@ export const PriceChart = ({
         </div>
       ) : (
         <>
-          <div className="relative bg-[#131a16] pt-2">
-            <svg
-              viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
-              role="img"
-              aria-label={`${timeframe} instant buy and sell price chart for ${item.name}`}
-              className="block h-auto w-full select-none"
-              onMouseMove={handleMouseMove}
-              onMouseLeave={() => setHoveredIndex(null)}
-            >
-              {geometry.yTicks.map((tick, idx) => (
-                <g key={idx}>
-                  <line
-                    x1={PADDING_LEFT}
-                    x2={WIDTH - PADDING_RIGHT}
-                    y1={tick.y}
-                    y2={tick.y}
-                    stroke="#28352e"
-                    strokeWidth={1}
-                  />
-                  <text
-                    x={PADDING_LEFT - 10}
-                    y={tick.y + 4}
-                    textAnchor="end"
-                    fill="#87988f"
-                    fontSize={11}
-                    fontFamily="ui-sans-serif, system-ui, sans-serif"
+          <div className="bg-[#131a16]">
+            {/* Mobile inline readout strip so hover/touch never covers header or legend */}
+            <div className="font-ui flex min-h-[34px] flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-[#24302a] px-3 py-1.5 text-[11px] sm:hidden">
+              {hoveredPoint ? (
+                <>
+                  <span className="text-[#9aa9a1]">
+                    {formatTooltipTime(hoveredPoint.timestamp, timeframe)}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                    <span className="text-[#35d66a]">
+                      Instant buy:{" "}
+                      {hoveredPoint.highPrice !== null ? formatGp(hoveredPoint.highPrice) : "—"}
+                    </span>
+                    <span className="text-[#ed812c]">
+                      Instant sell:{" "}
+                      {hoveredPoint.lowPrice !== null ? formatGp(hoveredPoint.lowPrice) : "—"}
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <span className="text-[#6d7d75]">Touch or drag chart to inspect prices</span>
+              )}
+            </div>
+
+            <div className="flex items-stretch pt-2">
+              {/* Crisp HTML Y-axis column aligned with SVG horizontal gridlines */}
+              <div
+                aria-hidden="true"
+                className="font-ui relative w-[74px] shrink-0 select-none sm:w-[82px]"
+              >
+                {geometry.yTicks.map((tick, idx) => (
+                  <span
+                    key={idx}
+                    className="absolute right-2 -translate-y-1/2 text-[11px] leading-none whitespace-nowrap text-[#87988f]"
+                    style={{ top: `${(tick.y / HEIGHT) * 100}%` }}
                   >
                     {formatCompactGp(tick.price)}
-                  </text>
-                </g>
-              ))}
-
-              {hoveredPoint && (
-                <line
-                  x1={hoveredPoint.x}
-                  x2={hoveredPoint.x}
-                  y1={PADDING_Y}
-                  y2={HEIGHT - PADDING_Y}
-                  stroke="#536b5f"
-                  strokeDasharray="3 3"
-                  strokeWidth={1}
-                />
-              )}
-
-              {geometry.highPolyline && (
-                <polyline
-                  points={geometry.highPolyline}
-                  fill="none"
-                  stroke="#35d66a"
-                  strokeWidth={2}
-                  strokeLinejoin="round"
-                  strokeLinecap="round"
-                />
-              )}
-
-              {geometry.lowPolyline && (
-                <polyline
-                  points={geometry.lowPolyline}
-                  fill="none"
-                  stroke="#ed812c"
-                  strokeWidth={2}
-                  strokeLinejoin="round"
-                  strokeLinecap="round"
-                />
-              )}
-
-              {hoveredPoint?.high && (
-                <circle
-                  cx={hoveredPoint.high.x}
-                  cy={hoveredPoint.high.y}
-                  r={5}
-                  fill="#35d66a"
-                  stroke="#111713"
-                  strokeWidth={1.5}
-                />
-              )}
-
-              {hoveredPoint?.low && (
-                <circle
-                  cx={hoveredPoint.low.x}
-                  cy={hoveredPoint.low.y}
-                  r={5}
-                  fill="#ed812c"
-                  stroke="#111713"
-                  strokeWidth={1.5}
-                />
-              )}
-            </svg>
-
-            {hoveredPoint && (
-              <div
-                className="font-ui pointer-events-none absolute -translate-x-1/2 -translate-y-full rounded border border-[#3a5547] bg-[#0e1914]/95 px-3 py-2 text-xs whitespace-nowrap text-[#e8f0eb] shadow-xl"
-                style={{
-                  left: `${Math.min(Math.max((hoveredPoint.x / WIDTH) * 100, 14), 86)}%`,
-                  top: `${Math.max(
-                    ((hoveredPoint.high?.y ?? hoveredPoint.low?.y ?? PADDING_Y) / HEIGHT) * 100 - 4,
-                    12,
-                  )}%`,
-                }}
-              >
-                <div className="mb-1 text-[11px] text-[#9aa9a1]">
-                  {formatTooltipTime(hoveredPoint.timestamp, timeframe)}
-                </div>
-                <div className="text-[#35d66a]">
-                  Buy: {hoveredPoint.highPrice !== null ? formatGp(hoveredPoint.highPrice) : "—"}
-                </div>
-                <div className="text-[#ed812c]">
-                  Sell: {hoveredPoint.lowPrice !== null ? formatGp(hoveredPoint.lowPrice) : "—"}
-                </div>
+                  </span>
+                ))}
               </div>
-            )}
+
+              <div className="relative min-w-0 flex-1">
+                <svg
+                  viewBox={`0 0 ${SVG_WIDTH} ${HEIGHT}`}
+                  role="img"
+                  aria-label={`${timeframe} instant buy and sell price chart for ${item.name}`}
+                  className="block h-auto w-full touch-pan-y select-none"
+                  onMouseMove={handleMouseMove}
+                  onMouseLeave={() => setHoveredIndex(null)}
+                  onTouchStart={handleTouch}
+                  onTouchMove={handleTouch}
+                >
+                  {geometry.yTicks.map((tick, idx) => (
+                    <line
+                      key={idx}
+                      x1={PADDING_LEFT}
+                      x2={SVG_WIDTH - PADDING_RIGHT}
+                      y1={tick.y}
+                      y2={tick.y}
+                      stroke="#28352e"
+                      strokeWidth={1}
+                    />
+                  ))}
+
+                  {hoveredPoint && (
+                    <line
+                      x1={hoveredPoint.x}
+                      x2={hoveredPoint.x}
+                      y1={PADDING_Y}
+                      y2={HEIGHT - PADDING_Y}
+                      stroke="#536b5f"
+                      strokeDasharray="3 3"
+                      strokeWidth={1}
+                    />
+                  )}
+
+                  {geometry.highSeries.segments.map((pointsAttr, idx) => (
+                    <polyline
+                      key={`high-seg-${idx}`}
+                      points={pointsAttr}
+                      fill="none"
+                      stroke="#35d66a"
+                      strokeWidth={2}
+                      strokeLinejoin="round"
+                      strokeLinecap="round"
+                    />
+                  ))}
+
+                  {geometry.highSeries.isolatedPoints.map((pt, idx) => (
+                    <circle
+                      key={`high-dot-${idx}`}
+                      cx={pt.x}
+                      cy={pt.y}
+                      r={2.5}
+                      fill="#35d66a"
+                    />
+                  ))}
+
+                  {geometry.lowSeries.segments.map((pointsAttr, idx) => (
+                    <polyline
+                      key={`low-seg-${idx}`}
+                      points={pointsAttr}
+                      fill="none"
+                      stroke="#ed812c"
+                      strokeWidth={2}
+                      strokeLinejoin="round"
+                      strokeLinecap="round"
+                    />
+                  ))}
+
+                  {geometry.lowSeries.isolatedPoints.map((pt, idx) => (
+                    <circle
+                      key={`low-dot-${idx}`}
+                      cx={pt.x}
+                      cy={pt.y}
+                      r={2.5}
+                      fill="#ed812c"
+                    />
+                  ))}
+
+                  {hoveredPoint?.high && (
+                    <circle
+                      cx={hoveredPoint.high.x}
+                      cy={hoveredPoint.high.y}
+                      r={5}
+                      fill="#35d66a"
+                      stroke="#111713"
+                      strokeWidth={1.5}
+                    />
+                  )}
+
+                  {hoveredPoint?.low && (
+                    <circle
+                      cx={hoveredPoint.low.x}
+                      cy={hoveredPoint.low.y}
+                      r={5}
+                      fill="#ed812c"
+                      stroke="#111713"
+                      strokeWidth={1.5}
+                    />
+                  )}
+                </svg>
+
+                {hoveredPoint && (
+                  <div
+                    className={`font-ui pointer-events-none absolute hidden -translate-x-1/2 rounded border border-[#3a5547] bg-[#0e1914]/95 px-3 py-2 text-xs whitespace-nowrap text-[#e8f0eb] shadow-xl sm:block ${
+                      flipTooltipBelow ? "translate-y-0" : "-translate-y-full"
+                    }`}
+                    style={{
+                      left: `${Math.min(Math.max((hoveredPoint.x / SVG_WIDTH) * 100, 16), 84)}%`,
+                      top: flipTooltipBelow
+                        ? `${Math.min((hoveredAnchorY / HEIGHT) * 100 + 6, 62)}%`
+                        : `${Math.max((hoveredAnchorY / HEIGHT) * 100 - 6, 28)}%`,
+                    }}
+                  >
+                    <div className="mb-1 text-[11px] text-[#9aa9a1]">
+                      {formatTooltipTime(hoveredPoint.timestamp, timeframe)}
+                    </div>
+                    <div className="text-[#35d66a]">
+                      Instant buy:{" "}
+                      {hoveredPoint.highPrice !== null ? formatGp(hoveredPoint.highPrice) : "—"}
+                    </div>
+                    <div className="text-[#ed812c]">
+                      Instant sell:{" "}
+                      {hoveredPoint.lowPrice !== null ? formatGp(hoveredPoint.lowPrice) : "—"}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
 
-          <div className="font-ui mt-2 flex justify-between px-1 text-[11px] text-[#9aa9a1]">
+          <div className="font-ui mt-2 flex justify-between pr-1 pl-[74px] text-[11px] text-[#9aa9a1] sm:pl-[82px]">
             <span>{formatAxisTime(geometry.firstTimestamp, timeframe)}</span>
             <span className="uppercase">{timeframe} window</span>
             <span>{formatAxisTime(geometry.lastTimestamp, timeframe)}</span>
