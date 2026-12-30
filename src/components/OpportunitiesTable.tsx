@@ -413,7 +413,11 @@ export const OpportunitiesTable = ({
                     className={`px-2.5 py-2.5 font-bold whitespace-nowrap ${
                       isPositiveMargin ? "text-[#36d982]" : "text-[#f06d6d]"
                     }`}
-                    title={`After-tax sell: ${formatGp(item.afterTaxSell)} (GE tax: ${formatGp(item.tax)})`}
+                    title={
+                      item.conversionFee > 0
+                        ? `After-tax sell: ${formatGp(item.afterTaxSell)} (10% bond fee: ${formatGp(item.conversionFee)})`
+                        : `After-tax sell: ${formatGp(item.afterTaxSell)} (GE tax: ${formatGp(item.tax)})`
+                    }
                   >
                     {formatSignedGp(item.margin)}
                   </td>

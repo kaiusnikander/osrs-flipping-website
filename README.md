@@ -14,7 +14,7 @@ An OSRS Grand Exchange flipping analytics dashboard that scans the live RuneScap
 ## Flipping calculation model
 
 - **Full-market live scan**: Pulls `/mapping` (cached 24h), `/latest`, `/1h`, and `/24h` (cached 60s) from `https://prices.runescape.wiki/api/v1/osrs`.
-- **Exact OSRS GE tax**: 2% floored per item, capped at 5,000,000 gp (`>= 250M`), `0 gp` under 50 gp, and exempt for Old school bonds (`#13190`).
+- **Exact OSRS GE tax & bond fee**: 2% floored per item, capped at 5,000,000 gp (`>= 250M`), `0 gp` under 50 gp. Old school bonds (`#13190`) are exempt from the 2% GE sale tax, but include the mandatory **10% conversion fee** required to make GE-bought bonds tradeable again.
 - **Anti-manipulation defaults**: Requires positive post-tax margin, both buy and sell trades within 60 minutes, `>= 100` daily volume with balanced two-sided flow, and latest prices within 20% of the 1h average (with an optional UI toggle to inspect riskier flips).
 - **Realistic 4h profit**: `postTaxMargin * min(buyLimit, est4hVolume, budgetAffordableUnits)` where `est4hVolume = floor(dailyVolume / 6)`.
 - **Risk tier (`Low` / `Med` / `High`)**: Weighted score across 24h liquidity, latest-vs-1h price deviation, trade freshness, and spread/flow balance.

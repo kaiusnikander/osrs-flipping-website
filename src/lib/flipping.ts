@@ -51,6 +51,7 @@ export type FlipOpportunity = {
   icon?: string;
   buyPrice: number;
   sellPrice: number;
+  conversionFee: number;
   tax: number;
   afterTaxSell: number;
   margin: number;
@@ -77,6 +78,7 @@ export type ExcludedItemDiagnosis = {
   icon?: string;
   buyPrice: number | null;
   sellPrice: number | null;
+  conversionFee: number;
   tax: number;
   margin: number | null;
   volume: number;
@@ -105,7 +107,9 @@ export type DatabaseFallbackItem = {
 
 export const GE_TAX_RATE = 0.02;
 export const MAX_GE_TAX = 5_000_000;
-export const TAX_EXEMPT_ITEM_IDS = new Set<number>([13190]); // Old school bond
+export const OLD_SCHOOL_BOND_ID = 13190;
+export const BOND_CONVERSION_FEE_RATE = 0.1;
+export const TAX_EXEMPT_ITEM_IDS = new Set<number>([OLD_SCHOOL_BOND_ID]);
 export const UNKNOWN_LIMIT_CAP = 8;
 export const ROI_CAP_MIN_BUY_PRICE = 500;
 export const ROI_SORT_MIN_PROFIT_GP = 10_000;
@@ -148,6 +152,18 @@ export const calculateGeTax = (sellPrice: number, itemId?: number): number => {
   }
 
   return Math.min(Math.floor(sellPrice * GE_TAX_RATE), MAX_GE_TAX);
+};
+
+/**
+ * Computes the 10% conversion fee required to make a GE-bought Old school bond
+ * tradeable again before reselling it on the Grand Exchange.
+ */
+export const calculateConversionFee = (buyPrice: number, itemId?: number): number => {
+  if (itemId !== OLD_SCHOOL_BOND_ID || !Number.isFinite(buyPrice) || buyPrice <= 0) {
+    return 0;
+  }
+
+  return Math.floor(buyPrice * BOND_CONVERSION_FEE_RATE);
 };
 
 const clamp = (value: number, min: number, max: number): number =>
@@ -267,23 +283,27 @@ export const computeRiskScore = (params: {
 };
 
 export const getBudgetAdjustedMetrics = (
-  item: Pick<FlipOpportunity, "buyPrice" | "margin" | "effectiveQuantity" | "est4hProfit">,
+  item: Pick<FlipOpportunity, "buyPrice" | "margin" | "effectiveQuantity" | "est4hProfit"> & {
+    conversionFee?: number;
+  },
   maxBudgetGp: number | null,
 ): { quantity: number; profit: number; capitalRequired: number } => {
+  const unitCost = item.buyPrice + (item.conversionFee ?? 0);
+
   if (!maxBudgetGp || maxBudgetGp <= 0) {
     return {
       quantity: item.effectiveQuantity,
       profit: item.est4hProfit,
-      capitalRequired: item.buyPrice * item.effectiveQuantity,
+      capitalRequired: unitCost * item.effectiveQuantity,
     };
   }
 
-  const affordableUnits = item.buyPrice > 0 ? Math.floor(maxBudgetGp / item.buyPrice) : 0;
+  const affordableUnits = unitCost > 0 ? Math.floor(maxBudgetGp / unitCost) : 0;
   const quantity = Math.min(item.effectiveQuantity, affordableUnits);
   return {
     quantity,
     profit: item.margin * quantity,
-    capitalRequired: item.buyPrice * quantity,
+    capitalRequired: unitCost * quantity,
   };
 };
 
@@ -316,14 +336,16 @@ export const evaluateMarketOpportunities = (input: {
       continue;
     }
 
+    const conversionFee = calculateConversionFee(buyPrice, meta.id);
+    const unitCost = buyPrice + conversionFee;
     const tax = calculateGeTax(sellPrice, meta.id);
     const afterTaxSell = sellPrice - tax;
-    const margin = afterTaxSell - buyPrice;
+    const margin = afterTaxSell - unitCost;
     if (margin <= 0) {
       continue;
     }
 
-    const roi = (margin / buyPrice) * 100;
+    const roi = (margin / unitCost) * 100;
     if (buyPrice >= ROI_CAP_MIN_BUY_PRICE && roi > RELAXED_THRESHOLDS.maxRoi) {
       continue;
     }
@@ -454,6 +476,7 @@ export const evaluateMarketOpportunities = (input: {
       icon: meta.icon,
       buyPrice,
       sellPrice,
+      conversionFee,
       tax,
       afterTaxSell,
       margin,
@@ -495,14 +518,16 @@ export const evaluateDatabaseFallback = (
       continue;
     }
 
+    const conversionFee = calculateConversionFee(row.buyPrice, row.id);
+    const unitCost = row.buyPrice + conversionFee;
     const tax = calculateGeTax(row.sellPrice, row.id);
     const afterTaxSell = row.sellPrice - tax;
-    const margin = afterTaxSell - row.buyPrice;
+    const margin = afterTaxSell - unitCost;
     if (margin <= 0) {
       continue;
     }
 
-    const roi = (margin / row.buyPrice) * 100;
+    const roi = (margin / unitCost) * 100;
     const volume = isPositiveFinite(row.volume) ? row.volume : 0;
     const buyLimit = isPositiveFinite(row.buyLimit) ? row.buyLimit : 0;
     const est4hVolume = Math.max(1, Math.floor(volume / 12));
@@ -538,6 +563,7 @@ export const evaluateDatabaseFallback = (
       members: row.members,
       buyPrice: row.buyPrice,
       sellPrice: row.sellPrice,
+      conversionFee,
       tax,
       afterTaxSell,
       margin,
@@ -585,7 +611,11 @@ export const filterOpportunities = (
       return false;
     }
 
-    if (options.maxBudgetGp && options.maxBudgetGp > 0 && item.buyPrice > options.maxBudgetGp) {
+    if (
+      options.maxBudgetGp &&
+      options.maxBudgetGp > 0 &&
+      item.buyPrice + (item.conversionFee ?? 0) > options.maxBudgetGp
+    ) {
       return false;
     }
 
@@ -707,7 +737,10 @@ export const diagnoseExcludedItems = (input: {
     const buyLimit = isPositiveFinite(meta.limit) ? meta.limit : 0;
     const members = meta.members ?? true;
 
-    const base: Omit<ExcludedItemDiagnosis, "buyPrice" | "sellPrice" | "tax" | "margin" | "reason" | "status"> = {
+    const base: Omit<
+      ExcludedItemDiagnosis,
+      "buyPrice" | "sellPrice" | "conversionFee" | "tax" | "margin" | "reason" | "status"
+    > = {
       id: meta.id,
       name: meta.name,
       members,
@@ -729,6 +762,7 @@ export const diagnoseExcludedItems = (input: {
         ...base,
         buyPrice: null,
         sellPrice: null,
+        conversionFee: 0,
         tax: 0,
         margin: null,
         reason: "No live Buy/Sell quotes",
@@ -738,15 +772,18 @@ export const diagnoseExcludedItems = (input: {
 
     const buyPrice = live.low;
     const sellPrice = live.high;
+    const conversionFee = calculateConversionFee(buyPrice, meta.id);
+    const unitCost = buyPrice + conversionFee;
     const tax = calculateGeTax(sellPrice, meta.id);
     const afterTaxSell = sellPrice - tax;
-    const margin = afterTaxSell - buyPrice;
+    const margin = afterTaxSell - unitCost;
 
     if (sellPrice <= buyPrice) {
       return {
         ...base,
         buyPrice,
         sellPrice,
+        conversionFee,
         tax,
         margin,
         reason: "Inverted spread (buy >= sell)",
@@ -756,13 +793,18 @@ export const diagnoseExcludedItems = (input: {
 
     if (margin <= 0) {
       const sign = margin < 0 ? "-" : "";
+      const feeReason =
+        conversionFee > 0 && tax === 0
+          ? `Negative margin after ${formatDiagnosisGp(conversionFee)} 10% bond conversion fee (${sign}${formatDiagnosisGp(Math.abs(margin))})`
+          : `Negative margin after ${formatDiagnosisGp(tax)} GE tax (${sign}${formatDiagnosisGp(Math.abs(margin))})`;
       return {
         ...base,
         buyPrice,
         sellPrice,
+        conversionFee,
         tax,
         margin,
-        reason: `Negative margin after ${formatDiagnosisGp(tax)} GE tax (${sign}${formatDiagnosisGp(Math.abs(margin))})`,
+        reason: feeReason,
         status: "excluded",
       };
     }
@@ -781,6 +823,7 @@ export const diagnoseExcludedItems = (input: {
         ...base,
         buyPrice,
         sellPrice,
+        conversionFee,
         tax,
         margin,
         reason: "No recent trade timestamps",
@@ -794,6 +837,7 @@ export const diagnoseExcludedItems = (input: {
         ...base,
         buyPrice,
         sellPrice,
+        conversionFee,
         tax,
         margin,
         reason: "No trade in the last 6 hours",
@@ -806,6 +850,7 @@ export const diagnoseExcludedItems = (input: {
         ...base,
         buyPrice,
         sellPrice,
+        conversionFee,
         tax,
         margin,
         reason: `Very low 24h volume (${diagnosisNumberFmt.format(volume)})`,
@@ -813,12 +858,13 @@ export const diagnoseExcludedItems = (input: {
       };
     }
 
-    const roi = (margin / buyPrice) * 100;
+    const roi = (margin / unitCost) * 100;
     if (buyPrice >= ROI_CAP_MIN_BUY_PRICE && roi > RELAXED_THRESHOLDS.maxRoi) {
       return {
         ...base,
         buyPrice,
         sellPrice,
+        conversionFee,
         tax,
         margin,
         reason: "Extreme >100% spread spike rejected",
@@ -838,6 +884,7 @@ export const diagnoseExcludedItems = (input: {
         ...base,
         buyPrice,
         sellPrice,
+        conversionFee,
         tax,
         margin,
         reason: `Sharp price spike vs recent average (${Math.round(priceDeviation * 100)}%)`,
@@ -873,6 +920,7 @@ export const diagnoseExcludedItems = (input: {
         ...base,
         buyPrice,
         sellPrice,
+        conversionFee,
         tax,
         margin,
         reason: `Available under risky flips (${flags.join(", ")})`,
@@ -884,6 +932,7 @@ export const diagnoseExcludedItems = (input: {
       ...base,
       buyPrice,
       sellPrice,
+      conversionFee,
       tax,
       margin,
       reason: "Hidden by active budget or membership filter",

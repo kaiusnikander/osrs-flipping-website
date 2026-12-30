@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  calculateConversionFee,
   calculateGeTax,
   computeRiskScore,
   diagnoseExcludedItems,
@@ -9,6 +10,7 @@ import {
   getBudgetAdjustedMetrics,
   getOsrsWikiIconUrl,
   MAX_GE_TAX,
+  OLD_SCHOOL_BOND_ID,
   ROI_SORT_MIN_PROFIT_GP,
   sortOpportunities,
   STRICT_THRESHOLDS,
@@ -44,7 +46,19 @@ describe("calculateGeTax", () => {
   });
 
   it("exempts Old school bonds from GE tax", () => {
-    expect(calculateGeTax(14_000_000, 13190)).toBe(0);
+    expect(calculateGeTax(14_000_000, OLD_SCHOOL_BOND_ID)).toBe(0);
+  });
+});
+
+describe("calculateConversionFee", () => {
+  it("applies 10% floored conversion fee to Old school bonds only", () => {
+    expect(calculateConversionFee(14_000_000, OLD_SCHOOL_BOND_ID)).toBe(1_400_000);
+    expect(calculateConversionFee(14_000_009, OLD_SCHOOL_BOND_ID)).toBe(1_400_000);
+    expect(calculateConversionFee(14_000_000, 4151)).toBe(0);
+    expect(calculateConversionFee(14_000_000)).toBe(0);
+    expect(calculateConversionFee(0, OLD_SCHOOL_BOND_ID)).toBe(0);
+    expect(calculateConversionFee(-100, OLD_SCHOOL_BOND_ID)).toBe(0);
+    expect(calculateConversionFee(Number.NaN, OLD_SCHOOL_BOND_ID)).toBe(0);
   });
 });
 
@@ -334,20 +348,21 @@ describe("evaluateMarketOpportunities", () => {
     expect(missing.flags).toContain("No 1h baseline");
   });
 
-  it("handles Number.isFinite guards, consistent hourly/daily isOneSided checks, and Bond tax exemption", () => {
+  it("handles Number.isFinite guards, consistent hourly/daily isOneSided checks, and Bond conversion fee", () => {
     const results = evaluateMarketOpportunities({
       mapping: [
         { id: 7001, name: "NaN price item", members: true, limit: 100 },
         { id: 7002, name: "Infinity time item", members: true, limit: 100 },
         { id: 7003, name: "Hourly one-sided item", members: true, limit: 100 },
         { id: 7004, name: "Zero daily active hourly", members: true, limit: 100 },
-        { id: 13190, name: "Old school bond", members: false, limit: 100 },
+        { id: OLD_SCHOOL_BOND_ID, name: "Old school bond", members: false, limit: 100 },
       ],
       latest: {
         "7001": { low: Number.NaN, lowTime: NOW_SEC - 60, high: 10_000, highTime: NOW_SEC - 60 },
         "7002": { low: 10_000, lowTime: Number.POSITIVE_INFINITY, high: 10_500, highTime: NOW_SEC - 60 },
         "7003": { low: 10_000, lowTime: NOW_SEC - 60, high: 10_500, highTime: NOW_SEC - 60 },
         "7004": { low: 10_000, lowTime: NOW_SEC - 60, high: 10_500, highTime: NOW_SEC - 60 },
+        // Normal 14M -> 14.2M spread is a -1.2M loss after 10% (1.4M) conversion fee
         "13190": { low: 14_000_000, lowTime: NOW_SEC - 60, high: 14_200_000, highTime: NOW_SEC - 60 },
       },
       oneHour: {
@@ -377,11 +392,42 @@ describe("evaluateMarketOpportunities", () => {
     expect(zeroDaily.flags).not.toContain("One-sided flow");
     expect(zeroDaily.isStrictPass).toBe(true);
 
-    // Bond pays 0 GE tax
-    const bond = results.find((item) => item.id === 13190)!;
+    // Bond with 14M -> 14.2M spread is excluded because 10% (1.4M) conversion fee exceeds spread
+    expect(results.find((item) => item.id === OLD_SCHOOL_BOND_ID)).toBeUndefined();
+
+    // Bond with >10% spread (14M -> 15.6M) pays 0 GE tax, 1.4M conversion fee, 200k net profit
+    const profitableBondResults = evaluateMarketOpportunities({
+      mapping: [{ id: OLD_SCHOOL_BOND_ID, name: "Old school bond", members: false, limit: 100 }],
+      latest: {
+        "13190": { low: 14_000_000, lowTime: NOW_SEC - 60, high: 15_600_000, highTime: NOW_SEC - 60 },
+      },
+      oneHour: {
+        "13190": { avgHighPrice: 15_590_000, highPriceVolume: 100, avgLowPrice: 14_010_000, lowPriceVolume: 100 },
+      },
+      twentyFourHour: {
+        "13190": { avgHighPrice: 15_580_000, highPriceVolume: 1_500, avgLowPrice: 14_000_000, lowPriceVolume: 1_500 },
+      },
+      nowMs: NOW_MS,
+    });
+    const bond = profitableBondResults.find((item) => item.id === OLD_SCHOOL_BOND_ID)!;
     expect(bond.tax).toBe(0);
+    expect(bond.conversionFee).toBe(1_400_000);
     expect(bond.margin).toBe(200_000);
+    expect(bond.roi).toBeCloseTo((200_000 / 15_400_000) * 100, 5);
     expect(bond.isStrictPass).toBe(true);
+
+    // Capital and budget filter must include the upfront 10% bond conversion fee (15.4M/bond)
+    const bondBudget = getBudgetAdjustedMetrics(bond, 20_000_000);
+    expect(bondBudget.quantity).toBe(1);
+    expect(bondBudget.capitalRequired).toBe(15_400_000);
+    expect(
+      filterOpportunities([bond], {
+        query: "",
+        membership: "all",
+        maxBudgetGp: 15_000_000,
+        includeRisky: false,
+      }),
+    ).toEqual([]);
   });
 
   it("caps 4h profit realistically when a cash budget is set", () => {
@@ -589,6 +635,17 @@ describe("evaluateDatabaseFallback", () => {
           members: true,
           updatedAt: new Date(NOW_MS - freshAgeMs),
         },
+        // Old school bond with <10% spread (filtered out as loss after conversion fee)
+        {
+          id: OLD_SCHOOL_BOND_ID,
+          name: "Old school bond",
+          buyPrice: 14_000_000,
+          sellPrice: 14_200_000,
+          volume: 3_000,
+          buyLimit: 100,
+          members: false,
+          updatedAt: new Date(NOW_MS - freshAgeMs),
+        },
       ],
       NOW_MS,
     );
@@ -623,6 +680,7 @@ describe("UX upgrades: icon URLs, smart sorting, and excluded-item diagnosis", (
     members: true,
     buyPrice: 1_000,
     sellPrice: 1_100,
+    conversionFee: 0,
     tax: 22,
     afterTaxSell: 1_078,
     margin: 78,
@@ -754,5 +812,29 @@ describe("UX upgrades: icon URLs, smart sorting, and excluded-item diagnosis", (
     expect(dragonDiag.find((d) => d.id === 536)?.reason).toBe("Inverted spread (buy >= sell)");
     expect(dragonDiag.find((d) => d.id === 9001)?.reason).toBe("No trade in the last 6 hours");
     expect(dragonDiag.find((d) => d.id === 9002)?.reason).toBe("No live Buy/Sell quotes");
+
+    const bondDiag = diagnoseExcludedItems({
+      query: "old school bond",
+      mapping: [{ id: OLD_SCHOOL_BOND_ID, name: "Old school bond", members: false, limit: 100 }],
+      latest: {
+        "13190": {
+          low: 14_000_000,
+          lowTime: NOW_SEC - 60,
+          high: 14_200_000,
+          highTime: NOW_SEC - 60,
+        },
+      },
+      oneHour: {},
+      twentyFourHour: {},
+      nowMs: NOW_MS,
+    });
+    expect(bondDiag).toHaveLength(1);
+    expect(bondDiag[0].conversionFee).toBe(1_400_000);
+    expect(bondDiag[0].tax).toBe(0);
+    expect(bondDiag[0].margin).toBe(-1_200_000);
+    expect(bondDiag[0].status).toBe("excluded");
+    expect(bondDiag[0].reason).toBe(
+      "Negative margin after 1,400,000 gp 10% bond conversion fee (-1,200,000 gp)",
+    );
   });
 });

@@ -362,7 +362,9 @@ export const PriceChart = ({
           <div className="mt-1 text-sm font-semibold whitespace-nowrap text-[#e8f0eb]">
             {formatGp(item.buyPrice)}
           </div>
-          <div className="text-[10px] text-[#9aa9a1]">at Instant-sell</div>
+          <div className="text-[10px] text-[#9aa9a1]">
+            {item.conversionFee > 0 ? "at Instant-sell (+10% bond fee)" : "at Instant-sell"}
+          </div>
         </div>
 
         <div className="border border-[#2e3b34] bg-[#131a16] p-2.5">
@@ -417,7 +419,10 @@ export const PriceChart = ({
             }`}
             title={`After-tax sell: ${formatGp(item.afterTaxSell)}`}
           >
-            {formatSignedGp(item.margin)}/ea · {formatGp(item.tax)} tax
+            {formatSignedGp(item.margin)}/ea ·{" "}
+            {item.conversionFee > 0 && item.tax === 0
+              ? `${formatGp(item.conversionFee)} bond fee`
+              : `${formatGp(item.tax)} tax`}
           </div>
         </div>
       </div>
