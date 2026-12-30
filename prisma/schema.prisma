@@ -13,9 +13,12 @@ model Item {
   buyPrice  Int
   sellPrice Int
   volume    Int
+  buyLimit  Int      @default(0)
+  members   Boolean  @default(true)
   updatedAt DateTime @updatedAt
   createdAt DateTime @default(now())
 
   @@index([sellPrice])
   @@index([volume])
+  @@index([members])
 }

@@ -1,16 +1,8 @@
+import { getItemPriceHistory, parseTimeframe } from "@/lib/osrs-api";
 import { NextResponse } from "next/server";
 
-const PRICES_API = "https://prices.runescape.wiki/api/v2/osrs";
-const USER_AGENT = "GE Scout - OSRS flipping dashboard";
-
-type PricePoint = {
-  timestamp: number;
-  avgHighPrice: number | null;
-  avgLowPrice: number | null;
-};
-
 export const GET = async (
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ id: string }> },
 ) => {
   const { id } = await params;
@@ -19,18 +11,19 @@ export const GET = async (
     return NextResponse.json({ error: "Invalid item id" }, { status: 400 });
   }
 
+  const { searchParams } = new URL(request.url);
+  const timeframe = parseTimeframe(searchParams.get("range"));
+
   try {
-    const response = await fetch(`${PRICES_API}/timeseries?lookback=6h&id=${id}`, {
-      headers: { "User-Agent": USER_AGENT },
-      next: { revalidate: 300 },
-    });
-
-    if (!response.ok) {
-      return NextResponse.json({ error: "Price history unavailable" }, { status: response.status });
-    }
-
-    const result = (await response.json()) as { data: PricePoint[] };
-    return NextResponse.json({ points: result.data });
+    const points = await getItemPriceHistory(Number(id), timeframe);
+    return NextResponse.json(
+      { points, timeframe },
+      {
+        headers: {
+          "Cache-Control": "public, s-maxage=60, stale-while-revalidate=60",
+        },
+      },
+    );
   } catch {
     return NextResponse.json({ error: "Price history unavailable" }, { status: 502 });
   }
