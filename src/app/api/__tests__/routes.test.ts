@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearOsrsMarketCache } from "@/lib/osrs-api";
+import { clearOsrsMarketCache, getMarketSnapshot } from "@/lib/osrs-api";
 
 vi.mock("@/lib/db", () => ({
   db: {
     item: {
       findMany: vi.fn(),
       upsert: vi.fn(),
+      deleteMany: vi.fn(),
     },
     $transaction: vi.fn().mockResolvedValue([]),
   },
@@ -15,78 +16,75 @@ import { db } from "@/lib/db";
 import { GET as getItems } from "@/app/api/items/route";
 import { GET as getItemHistory } from "@/app/api/items/[id]/route";
 
+const buildHealthyMarketFetch = (
+  mapping: Array<{ id: number; name: string; members: boolean; limit: number }>,
+) => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const latest: Record<string, unknown> = {};
+  const oneHour: Record<string, unknown> = {};
+  const twentyFourHour: Record<string, unknown> = {};
+
+  for (const item of mapping) {
+    const key = String(item.id);
+    latest[key] = {
+      low: 2_000_000,
+      lowTime: nowSec - 60,
+      high: 2_100_000,
+      highTime: nowSec - 60,
+    };
+    oneHour[key] = {
+      avgHighPrice: 2_095_000,
+      highPriceVolume: 40,
+      avgLowPrice: 2_005_000,
+      lowPriceVolume: 40,
+    };
+    twentyFourHour[key] = {
+      avgHighPrice: 2_090_000,
+      highPriceVolume: 800,
+      avgLowPrice: 2_000_000,
+      lowPriceVolume: 800,
+    };
+  }
+
+  return vi.fn(async (input: string | URL, init?: RequestInit) => {
+    void init;
+    const url = String(input);
+    if (url.endsWith("/mapping")) {
+      return new Response(JSON.stringify(mapping), { status: 200 });
+    }
+    if (url.endsWith("/latest")) {
+      return new Response(JSON.stringify({ data: latest }), { status: 200 });
+    }
+    if (url.endsWith("/1h")) {
+      return new Response(JSON.stringify({ data: oneHour }), { status: 200 });
+    }
+    if (url.endsWith("/24h")) {
+      return new Response(JSON.stringify({ data: twentyFourHour }), { status: 200 });
+    }
+    return new Response("Not found", { status: 404 });
+  });
+};
+
 describe("GET /api/items", () => {
   beforeEach(() => {
     clearOsrsMarketCache();
-    vi.restoreAllMocks();
+    vi.clearAllMocks();
+    vi.mocked(db.$transaction).mockResolvedValue([]);
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
   });
 
-  it("scans the live Wiki v1 market and returns ranked opportunities", async () => {
-    const nowSec = Math.floor(Date.now() / 1000);
-    const mockFetch = vi.fn(async (input: string | URL) => {
-      const url = String(input);
-      if (url.endsWith("/mapping")) {
-        return new Response(
-          JSON.stringify([{ id: 4151, name: "Abyssal whip", members: true, limit: 70 }]),
-          { status: 200 },
-        );
-      }
-      if (url.endsWith("/latest")) {
-        return new Response(
-          JSON.stringify({
-            data: {
-              "4151": {
-                low: 2_000_000,
-                lowTime: nowSec - 60,
-                high: 2_100_000,
-                highTime: nowSec - 60,
-              },
-            },
-          }),
-          { status: 200 },
-        );
-      }
-      if (url.endsWith("/1h")) {
-        return new Response(
-          JSON.stringify({
-            data: {
-              "4151": {
-                avgHighPrice: 2_095_000,
-                highPriceVolume: 40,
-                avgLowPrice: 2_005_000,
-                lowPriceVolume: 40,
-              },
-            },
-          }),
-          { status: 200 },
-        );
-      }
-      if (url.endsWith("/24h")) {
-        return new Response(
-          JSON.stringify({
-            data: {
-              "4151": {
-                avgHighPrice: 2_090_000,
-                highPriceVolume: 800,
-                avgLowPrice: 2_000_000,
-                lowPriceVolume: 800,
-              },
-            },
-          }),
-          { status: 200 },
-        );
-      }
-      return new Response("Not found", { status: 404 });
-    });
-
+  it("scans the live Wiki v1 market and returns ranked opportunities with cacheable headers", async () => {
+    const mockFetch = buildHealthyMarketFetch([
+      { id: 4151, name: "Abyssal whip", members: true, limit: 70 },
+    ]);
     vi.stubGlobal("fetch", mockFetch);
 
     const response = await getItems(new Request("http://localhost:3000/api/items"));
     expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toContain("s-maxage=60");
 
     const body = await response.json();
     expect(body.source).toBe("live");
@@ -97,11 +95,119 @@ describe("GET /api/items", () => {
     expect(body.items[0].buyLimit).toBe(70);
   });
 
-  it("falls back to SQLite snapshot when the Wiki API fails", async () => {
+  it("bypasses Next.js Data Cache with cache: no-store on ?refresh=1", async () => {
+    const mockFetch = buildHealthyMarketFetch([
+      { id: 4151, name: "Abyssal whip", members: true, limit: 70 },
+    ]);
+    vi.stubGlobal("fetch", mockFetch);
+
+    const response = await getItems(new Request("http://localhost:3000/api/items?refresh=1"));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+
+    expect(mockFetch).toHaveBeenCalledTimes(4);
+    for (const [, init] of mockFetch.mock.calls) {
+      const fetchInit = init as RequestInit & { next?: unknown };
+      expect(fetchInit.cache).toBe("no-store");
+      expect(fetchInit.next).toBeUndefined();
+    }
+  });
+
+  it("deduplicates concurrent in-flight getMarketSnapshot and mapping requests", async () => {
+    const mockFetch = buildHealthyMarketFetch([
+      { id: 4151, name: "Abyssal whip", members: true, limit: 70 },
+    ]);
+    vi.stubGlobal("fetch", mockFetch);
+
+    const [a, b, c] = await Promise.all([
+      getMarketSnapshot(),
+      getMarketSnapshot(),
+      getMarketSnapshot(),
+    ]);
+
+    expect(a.fetchedAt).toBe(b.fetchedAt);
+    expect(b.fetchedAt).toBe(c.fetchedAt);
+    // Only 1 /mapping + 1 /latest + 1 /1h + 1 /24h call total
+    expect(mockFetch).toHaveBeenCalledTimes(4);
+  });
+
+  it("persists up to 80 Members + 20 F2P strict items and prunes stale rows in one transaction", async () => {
+    const mapping = [
+      ...Array.from({ length: 90 }, (_, idx) => ({
+        id: 10_000 + idx,
+        name: `Members item ${idx}`,
+        members: true,
+        limit: 70,
+      })),
+      ...Array.from({ length: 30 }, (_, idx) => ({
+        id: 20_000 + idx,
+        name: `F2P item ${idx}`,
+        members: false,
+        limit: 70,
+      })),
+    ];
+
+    vi.stubGlobal("fetch", buildHealthyMarketFetch(mapping));
+
+    await getMarketSnapshot();
+    // Let fire-and-forget persistence settle
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(db.item.upsert).toHaveBeenCalledTimes(100);
+    const upsertedArgs = vi.mocked(db.item.upsert).mock.calls.map((call) => call[0]);
+    const membersCount = upsertedArgs.filter((arg) => arg.create.members).length;
+    const f2pCount = upsertedArgs.filter((arg) => !arg.create.members).length;
+    expect(membersCount).toBe(80);
+    expect(f2pCount).toBe(20);
+
+    expect(db.item.deleteMany).toHaveBeenCalledTimes(1);
+    const deleteArg = vi.mocked(db.item.deleteMany).mock.calls[0][0];
+    expect(deleteArg?.where?.id).toEqual({
+      notIn: expect.arrayContaining([10_000, 20_000]),
+    });
+    expect(db.$transaction).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries snapshot persistence after a transient DB error", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn().mockRejectedValue(new Error("Upstream unavailable")),
+      buildHealthyMarketFetch([{ id: 4151, name: "Abyssal whip", members: true, limit: 70 }]),
     );
+
+    vi.mocked(db.$transaction)
+      .mockRejectedValueOnce(new Error("SQLITE_BUSY"))
+      .mockResolvedValueOnce([]);
+
+    await getMarketSnapshot();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(db.$transaction).toHaveBeenCalledTimes(1);
+
+    // Since the first transaction failed, lastSnapshotPersistedAt must not block the retry
+    await getMarketSnapshot({ forceRefresh: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(db.$transaction).toHaveBeenCalledTimes(2);
+  });
+
+  it("prefers recent stale in-memory market cache over SQLite when live refresh fails", async () => {
+    vi.stubGlobal(
+      "fetch",
+      buildHealthyMarketFetch([{ id: 4151, name: "Abyssal whip", members: true, limit: 70 }]),
+    );
+
+    const initial = await getMarketSnapshot();
+    expect(initial.source).toBe("live");
+
+    // Simulate upstream failure on a forced refresh
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("Wiki 503")));
+    const fallback = await getMarketSnapshot({ forceRefresh: true });
+
+    expect(fallback.source).toBe("live");
+    expect(fallback.fetchedAt).toBe(initial.fetchedAt);
+    expect(db.item.findMany).not.toHaveBeenCalled();
+  });
+
+  it("falls back to SQLite ordered by updatedAt desc, volume desc with Cache-Control: no-store", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("Upstream unavailable")));
 
     vi.mocked(db.item.findMany).mockResolvedValue([
       {
@@ -119,6 +225,12 @@ describe("GET /api/items", () => {
 
     const response = await getItems(new Request("http://localhost:3000/api/items"));
     expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+
+    expect(db.item.findMany).toHaveBeenCalledWith({
+      orderBy: [{ updatedAt: "desc" }, { volume: "desc" }],
+      take: 200,
+    });
 
     const body = await response.json();
     expect(body.source).toBe("database");
@@ -127,6 +239,20 @@ describe("GET /api/items", () => {
     expect(body.items[0].buyLimit).toBe(10_000);
     expect(body.items[0].members).toBe(false);
   });
+
+  it("returns an empty database response instead of 500 if both Wiki and SQLite fail", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("Wiki down")));
+    vi.mocked(db.item.findMany).mockRejectedValue(new Error("DB offline"));
+
+    const response = await getItems(new Request("http://localhost:3000/api/items"));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+
+    const body = await response.json();
+    expect(body.source).toBe("database");
+    expect(body.items).toEqual([]);
+    expect(body.totalScanned).toBe(0);
+  });
 });
 
 describe("GET /api/items/[id]", () => {
@@ -134,17 +260,29 @@ describe("GET /api/items/[id]", () => {
     vi.unstubAllGlobals();
   });
 
-  it("returns 400 for non-numeric item IDs", async () => {
-    const response = await getItemHistory(
-      new Request("http://localhost:3000/api/items/abc"),
-      { params: Promise.resolve({ id: "abc" }) },
-    );
-    expect(response.status).toBe(400);
+  it("returns 400 for non-numeric, zero, negative, or unsafe integer item IDs", async () => {
+    for (const badId of ["abc", "0", "-5", "9007199254740992"]) {
+      const response = await getItemHistory(
+        new Request(`http://localhost:3000/api/items/${badId}`),
+        { params: Promise.resolve({ id: badId }) },
+      );
+      expect(response.status).toBe(400);
+    }
   });
 
-  it("queries v1 timeseries with timestep matching the requested range", async () => {
+  it("returns 502 when upstream price history fails", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("Upstream failure")));
+
+    const response = await getItemHistory(
+      new Request("http://localhost:3000/api/items/4151?range=24h"),
+      { params: Promise.resolve({ id: "4151" }) },
+    );
+    expect(response.status).toBe(502);
+  });
+
+  it("queries v1 timeseries with timestep matching the requested range and defaults to 6h", async () => {
     const nowSec = 1_750_000_000;
-    const mockFetch = vi.fn().mockResolvedValue(
+    const mockFetch = vi.fn().mockImplementation(async () =>
       new Response(
         JSON.stringify({
           data: [
@@ -158,18 +296,28 @@ describe("GET /api/items/[id]", () => {
     );
     vi.stubGlobal("fetch", mockFetch);
 
-    const response = await getItemHistory(
+    const response7d = await getItemHistory(
       new Request("http://localhost:3000/api/items/4151?range=7d"),
       { params: Promise.resolve({ id: "4151" }) },
     );
-    expect(response.status).toBe(200);
+    expect(response7d.status).toBe(200);
+    expect(String(mockFetch.mock.calls[0][0])).toContain(
+      "/api/v1/osrs/timeseries?timestep=1h&id=4151",
+    );
+    const body7d = await response7d.json();
+    expect(body7d.timeframe).toBe("7d");
+    expect(body7d.points).toHaveLength(2);
 
-    const calledUrl = String(mockFetch.mock.calls[0][0]);
-    expect(calledUrl).toContain("/api/v1/osrs/timeseries?timestep=1h&id=4151");
-
-    const body = await response.json();
-    expect(body.timeframe).toBe("7d");
-    // 8-day-old point should be trimmed by 7d lookback
-    expect(body.points).toHaveLength(2);
+    const responseDefault = await getItemHistory(
+      new Request("http://localhost:3000/api/items/4151"),
+      { params: Promise.resolve({ id: "4151" }) },
+    );
+    expect(responseDefault.status).toBe(200);
+    expect(String(mockFetch.mock.calls[1][0])).toContain(
+      "/api/v1/osrs/timeseries?timestep=5m&id=4151",
+    );
+    const bodyDefault = await responseDefault.json();
+    expect(bodyDefault.timeframe).toBe("6h");
+    expect(bodyDefault.points).toHaveLength(2);
   });
 });

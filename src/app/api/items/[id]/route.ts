@@ -7,7 +7,8 @@ export const GET = async (
 ) => {
   const { id } = await params;
 
-  if (!/^\d+$/.test(id)) {
+  const numericId = Number(id);
+  if (!/^\d+$/.test(id) || !Number.isSafeInteger(numericId) || numericId <= 0) {
     return NextResponse.json({ error: "Invalid item id" }, { status: 400 });
   }
 
@@ -15,7 +16,7 @@ export const GET = async (
   const timeframe = parseTimeframe(searchParams.get("range"));
 
   try {
-    const points = await getItemPriceHistory(Number(id), timeframe);
+    const points = await getItemPriceHistory(numericId, timeframe);
     return NextResponse.json(
       { points, timeframe },
       {

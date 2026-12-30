@@ -15,9 +15,11 @@ export const OSRS_PRICES_API = "https://prices.runescape.wiki/api/v1/osrs";
 
 const MAPPING_TTL_MS = 24 * 60 * 60 * 1000;
 const MARKET_TTL_MS = 60 * 1000;
+const STALE_MARKET_MAX_AGE_MS = 30 * 60 * 1000;
 const SNAPSHOT_PERSIST_TTL_MS = 10 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 10_000;
-const MAX_STORED_SNAPSHOT_ITEMS = 100;
+const MAX_STORED_MEMBERS_SNAPSHOT_ITEMS = 80;
+const MAX_STORED_F2P_SNAPSHOT_ITEMS = 20;
 const MAX_RISKY_ITEMS_IN_RESPONSE = 250;
 
 export const getWikiUserAgent = (): string =>
@@ -25,8 +27,12 @@ export const getWikiUserAgent = (): string =>
 
 type ServerCacheState = {
   mapping?: { data: WikiMappingItem[]; expiresAt: number };
-  market?: { data: MarketResponse; expiresAt: number };
+  market?: { data: MarketResponse; expiresAt: number; fetchedAtMs: number };
   lastSnapshotPersistedAt?: number;
+  inFlightMapping?: Promise<WikiMappingItem[]>;
+  inFlightMarket?: Promise<MarketResponse>;
+  inFlightForceMarket?: Promise<MarketResponse>;
+  inFlightPersist?: Promise<void>;
 };
 
 const globalForOsrsCache = globalThis as unknown as { __osrsMarketCache?: ServerCacheState };
@@ -39,17 +45,32 @@ export const clearOsrsMarketCache = (): void => {
   delete cache.mapping;
   delete cache.market;
   delete cache.lastSnapshotPersistedAt;
+  delete cache.inFlightMapping;
+  delete cache.inFlightMarket;
+  delete cache.inFlightForceMarket;
+  delete cache.inFlightPersist;
 };
 
-const fetchWikiJson = async <T>(path: string, revalidateSeconds: number): Promise<T> => {
-  const response = await fetch(`${OSRS_PRICES_API}${path}`, {
+const fetchWikiJson = async <T>(
+  path: string,
+  revalidateSeconds: number,
+  options?: { forceRefresh?: boolean },
+): Promise<T> => {
+  const fetchOptions: RequestInit & { next?: { revalidate: number } } = {
     headers: {
       "User-Agent": getWikiUserAgent(),
       Accept: "application/json",
     },
-    next: { revalidate: revalidateSeconds },
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
+  };
+
+  if (options?.forceRefresh) {
+    fetchOptions.cache = "no-store";
+  } else {
+    fetchOptions.next = { revalidate: revalidateSeconds };
+  }
+
+  const response = await fetch(`${OSRS_PRICES_API}${path}`, fetchOptions);
 
   if (!response.ok) {
     throw new Error(`OSRS Wiki API error (${response.status}) for ${path}`);
@@ -58,15 +79,29 @@ const fetchWikiJson = async <T>(path: string, revalidateSeconds: number): Promis
   return (await response.json()) as T;
 };
 
-const getItemMapping = async (): Promise<WikiMappingItem[]> => {
+const getItemMapping = async (forceRefresh = false): Promise<WikiMappingItem[]> => {
   const now = Date.now();
   if (cache.mapping && cache.mapping.expiresAt > now) {
     return cache.mapping.data;
   }
 
-  const mapping = await fetchWikiJson<WikiMappingItem[]>("/mapping", 86_400);
-  cache.mapping = { data: mapping, expiresAt: now + MAPPING_TTL_MS };
-  return mapping;
+  if (cache.inFlightMapping) {
+    return cache.inFlightMapping;
+  }
+
+  const promise = fetchWikiJson<WikiMappingItem[]>("/mapping", 86_400, { forceRefresh })
+    .then((mapping) => {
+      cache.mapping = { data: mapping, expiresAt: Date.now() + MAPPING_TTL_MS };
+      return mapping;
+    })
+    .finally(() => {
+      if (cache.inFlightMapping === promise) {
+        delete cache.inFlightMapping;
+      }
+    });
+
+  cache.inFlightMapping = promise;
+  return promise;
 };
 
 const persistFallbackSnapshot = async (opportunities: FlipOpportunity[]): Promise<void> => {
@@ -78,100 +113,177 @@ const persistFallbackSnapshot = async (opportunities: FlipOpportunity[]): Promis
     return;
   }
 
-  const topItems = opportunities
-    .filter((item) => item.isStrictPass)
-    .slice(0, MAX_STORED_SNAPSHOT_ITEMS);
+  if (cache.inFlightPersist) {
+    return cache.inFlightPersist;
+  }
+
+  const strictItems = opportunities.filter((item) => item.isStrictPass);
+  const topMembers = strictItems
+    .filter((item) => item.members)
+    .slice(0, MAX_STORED_MEMBERS_SNAPSHOT_ITEMS);
+  const topF2p = strictItems
+    .filter((item) => !item.members)
+    .slice(0, MAX_STORED_F2P_SNAPSHOT_ITEMS);
+  const topItems = [...topMembers, ...topF2p];
 
   if (!topItems.length) {
     return;
   }
 
-  cache.lastSnapshotPersistedAt = now;
+  const persistedIds = topItems.map((item) => item.id);
 
-  try {
-    await db.$transaction(
-      topItems.map((item) =>
-        db.item.upsert({
-          where: { id: item.id },
-          update: {
-            name: item.name,
-            buyPrice: Math.round(item.buyPrice),
-            sellPrice: Math.round(item.sellPrice),
-            volume: Math.round(item.volume),
-            buyLimit: Math.round(item.buyLimit),
-            members: item.members,
-          },
-          create: {
-            id: item.id,
-            name: item.name,
-            buyPrice: Math.round(item.buyPrice),
-            sellPrice: Math.round(item.sellPrice),
-            volume: Math.round(item.volume),
-            buyLimit: Math.round(item.buyLimit),
-            members: item.members,
-          },
+  const persistPromise = (async () => {
+    try {
+      await db.$transaction([
+        ...topItems.map((item) =>
+          db.item.upsert({
+            where: { id: item.id },
+            update: {
+              name: item.name,
+              buyPrice: Math.round(item.buyPrice),
+              sellPrice: Math.round(item.sellPrice),
+              volume: Math.round(item.volume),
+              buyLimit: Math.round(item.buyLimit),
+              members: item.members,
+            },
+            create: {
+              id: item.id,
+              name: item.name,
+              buyPrice: Math.round(item.buyPrice),
+              sellPrice: Math.round(item.sellPrice),
+              volume: Math.round(item.volume),
+              buyLimit: Math.round(item.buyLimit),
+              members: item.members,
+            },
+          }),
+        ),
+        db.item.deleteMany({
+          where: { id: { notIn: persistedIds } },
         }),
-      ),
-    );
-  } catch {
-    // Never let SQLite snapshot persistence break live market responses
-  }
+      ]);
+      cache.lastSnapshotPersistedAt = Date.now();
+    } catch {
+      // Never let SQLite snapshot persistence break live market responses;
+      // leave lastSnapshotPersistedAt unchanged so the next fetch can retry.
+    }
+  })().finally(() => {
+    if (cache.inFlightPersist === persistPromise) {
+      delete cache.inFlightPersist;
+    }
+  });
+
+  cache.inFlightPersist = persistPromise;
+  return persistPromise;
 };
 
 export const getMarketSnapshot = async (options?: {
   forceRefresh?: boolean;
 }): Promise<MarketResponse> => {
+  const forceRefresh = Boolean(options?.forceRefresh);
   const now = Date.now();
 
-  if (!options?.forceRefresh && cache.market && cache.market.expiresAt > now) {
+  if (!forceRefresh && cache.market && cache.market.expiresAt > now) {
     return cache.market.data;
   }
 
-  try {
-    const [mapping, latestRes, oneHourRes, twentyFourHourRes] = await Promise.all([
-      getItemMapping(),
-      fetchWikiJson<{ data: Record<string, WikiLatestEntry> }>("/latest", 60),
-      fetchWikiJson<{ data: Record<string, WikiWindowEntry> }>("/1h", 60),
-      fetchWikiJson<{ data: Record<string, WikiWindowEntry> }>("/24h", 300),
-    ]);
-
-    const evaluated = evaluateMarketOpportunities({
-      mapping,
-      latest: latestRes.data ?? {},
-      oneHour: oneHourRes.data ?? {},
-      twentyFourHour: twentyFourHourRes.data ?? {},
-      nowMs: now,
-    });
-
-    const strictItems = evaluated.filter((item) => item.isStrictPass);
-    const riskyItems = evaluated
-      .filter((item) => !item.isStrictPass)
-      .slice(0, MAX_RISKY_ITEMS_IN_RESPONSE);
-
-    const response: MarketResponse = {
-      items: [...strictItems, ...riskyItems],
-      source: "live",
-      fetchedAt: new Date(now).toISOString(),
-      totalScanned: mapping.length,
-    };
-
-    cache.market = { data: response, expiresAt: now + MARKET_TTL_MS };
-    void persistFallbackSnapshot(strictItems);
-
-    return response;
-  } catch {
-    const rows = await db.item.findMany({
-      orderBy: { volume: "desc" },
-      take: 200,
-    });
-
-    return {
-      items: evaluateDatabaseFallback(rows),
-      source: "database",
-      fetchedAt: new Date(now).toISOString(),
-      totalScanned: rows.length,
-    };
+  if (!forceRefresh && cache.inFlightMarket) {
+    return cache.inFlightMarket;
   }
+
+  if (forceRefresh && cache.inFlightForceMarket) {
+    return cache.inFlightForceMarket;
+  }
+
+  const fetchPromise = (async (): Promise<MarketResponse> => {
+    try {
+      const [mapping, latestRes, oneHourRes, twentyFourHourRes] = await Promise.all([
+        getItemMapping(forceRefresh),
+        fetchWikiJson<{ data: Record<string, WikiLatestEntry> }>("/latest", 60, {
+          forceRefresh,
+        }),
+        fetchWikiJson<{ data: Record<string, WikiWindowEntry> }>("/1h", 60, {
+          forceRefresh,
+        }),
+        fetchWikiJson<{ data: Record<string, WikiWindowEntry> }>("/24h", 300, {
+          forceRefresh,
+        }),
+      ]);
+
+      const fetchedAtMs = Date.now();
+      const evaluated = evaluateMarketOpportunities({
+        mapping,
+        latest: latestRes.data ?? {},
+        oneHour: oneHourRes.data ?? {},
+        twentyFourHour: twentyFourHourRes.data ?? {},
+        nowMs: fetchedAtMs,
+      });
+
+      const strictItems = evaluated.filter((item) => item.isStrictPass);
+      const riskyItems = evaluated
+        .filter((item) => !item.isStrictPass)
+        .slice(0, MAX_RISKY_ITEMS_IN_RESPONSE);
+
+      const response: MarketResponse = {
+        items: [...strictItems, ...riskyItems],
+        source: "live",
+        fetchedAt: new Date(fetchedAtMs).toISOString(),
+        totalScanned: mapping.length,
+      };
+
+      cache.market = {
+        data: response,
+        expiresAt: fetchedAtMs + MARKET_TTL_MS,
+        fetchedAtMs,
+      };
+      void persistFallbackSnapshot(strictItems);
+
+      return response;
+    } catch {
+      const fallbackNow = Date.now();
+      if (cache.market && fallbackNow - cache.market.fetchedAtMs <= STALE_MARKET_MAX_AGE_MS) {
+        return cache.market.data;
+      }
+
+      try {
+        const rows = await db.item.findMany({
+          orderBy: [{ updatedAt: "desc" }, { volume: "desc" }],
+          take: 200,
+        });
+
+        return {
+          items: evaluateDatabaseFallback(rows, fallbackNow),
+          source: "database",
+          fetchedAt: new Date(fallbackNow).toISOString(),
+          totalScanned: rows.length,
+        };
+      } catch {
+        return {
+          items: [],
+          source: "database",
+          fetchedAt: new Date(fallbackNow).toISOString(),
+          totalScanned: 0,
+        };
+      }
+    }
+  })().finally(() => {
+    if (cache.inFlightMarket === fetchPromise) {
+      delete cache.inFlightMarket;
+    }
+    if (cache.inFlightForceMarket === fetchPromise) {
+      delete cache.inFlightForceMarket;
+    }
+  });
+
+  if (forceRefresh) {
+    cache.inFlightForceMarket = fetchPromise;
+    if (!cache.inFlightMarket) {
+      cache.inFlightMarket = fetchPromise;
+    }
+  } else {
+    cache.inFlightMarket = fetchPromise;
+  }
+
+  return fetchPromise;
 };
 
 const TIMEFRAME_CONFIG: Record<

@@ -9,9 +9,10 @@ export const GET = async (request: Request) => {
 
   return NextResponse.json(snapshot, {
     headers: {
-      "Cache-Control": forceRefresh
-        ? "no-store"
-        : "public, s-maxage=60, stale-while-revalidate=30",
+      "Cache-Control":
+        forceRefresh || snapshot.source === "database"
+          ? "no-store"
+          : "public, s-maxage=60, stale-while-revalidate=30",
     },
   });
 };
