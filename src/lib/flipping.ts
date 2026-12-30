@@ -82,11 +82,14 @@ export type DatabaseFallbackItem = {
 export const GE_TAX_RATE = 0.02;
 export const MAX_GE_TAX = 5_000_000;
 export const TAX_EXEMPT_ITEM_IDS = new Set<number>([13190]); // Old school bond
+export const UNKNOWN_LIMIT_CAP = 8;
+export const ROI_CAP_MIN_BUY_PRICE = 500;
 
 export const STRICT_THRESHOLDS = {
   maxAgeMinutes: 60,
   minDailyVolume: 100,
   maxPriceDeviation: 0.2,
+  maxStrictRoi: 25,
   minSideRatio: 0.05,
   minSideVolume: 5,
 } as const;
@@ -95,6 +98,7 @@ export const RELAXED_THRESHOLDS = {
   maxAgeMinutes: 360,
   minDailyVolume: 10,
   maxPriceDeviation: 0.6,
+  maxRoi: 100,
 } as const;
 
 /**
@@ -116,30 +120,62 @@ export const calculateGeTax = (sellPrice: number, itemId?: number): number => {
 const clamp = (value: number, min: number, max: number): number =>
   Math.min(Math.max(value, min), max);
 
+const isPositiveFinite = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value) && value > 0;
+
+type SideBaselineSource = "1h" | "24h" | "none";
+
+const computeSideDeviation = (
+  latestPrice: number,
+  hourlyAvg: number | null | undefined,
+  dailyAvg: number | null | undefined,
+): { deviation: number | null; source: SideBaselineSource } => {
+  if (isPositiveFinite(hourlyAvg)) {
+    return {
+      deviation: Math.abs(latestPrice - hourlyAvg) / hourlyAvg,
+      source: "1h",
+    };
+  }
+
+  if (isPositiveFinite(dailyAvg)) {
+    return {
+      deviation: Math.abs(latestPrice - dailyAvg) / dailyAvg,
+      source: "24h",
+    };
+  }
+
+  return { deviation: null, source: "none" };
+};
+
 const computeDeviation = (
   latestHigh: number,
   latestLow: number,
-  reference?: WikiWindowEntry,
-): number | null => {
-  if (!reference) {
-    return null;
-  }
+  hourly?: WikiWindowEntry,
+  daily?: WikiWindowEntry,
+): {
+  deviation: number | null;
+  usedDailyFallback: boolean;
+  missingBaseline: boolean;
+} => {
+  const highSide = computeSideDeviation(latestHigh, hourly?.avgHighPrice, daily?.avgHighPrice);
+  const lowSide = computeSideDeviation(latestLow, hourly?.avgLowPrice, daily?.avgLowPrice);
 
   const deviations: number[] = [];
-
-  if (reference.avgHighPrice && reference.avgHighPrice > 0) {
-    deviations.push(Math.abs(latestHigh - reference.avgHighPrice) / reference.avgHighPrice);
+  if (highSide.deviation !== null) {
+    deviations.push(highSide.deviation);
+  }
+  if (lowSide.deviation !== null) {
+    deviations.push(lowSide.deviation);
   }
 
-  if (reference.avgLowPrice && reference.avgLowPrice > 0) {
-    deviations.push(Math.abs(latestLow - reference.avgLowPrice) / reference.avgLowPrice);
-  }
+  const missingBaseline = highSide.source === "none" || lowSide.source === "none";
+  const usedDailyFallback = highSide.source === "24h" || lowSide.source === "24h";
 
-  if (!deviations.length) {
-    return null;
-  }
-
-  return Math.max(...deviations);
+  return {
+    deviation: deviations.length ? Math.max(...deviations) : null,
+    usedDailyFallback,
+    missingBaseline,
+  };
 };
 
 export const computeRiskScore = (params: {
@@ -149,6 +185,7 @@ export const computeRiskScore = (params: {
   roi: number;
   isOneSided: boolean;
   missingBaseline: boolean;
+  unknownLimit?: boolean;
 }): { riskScore: number; riskLevel: RiskLevel } => {
   const {
     dailyVolume,
@@ -157,26 +194,37 @@ export const computeRiskScore = (params: {
     roi,
     isOneSided,
     missingBaseline,
+    unknownLimit = false,
   } = params;
 
   // 1. Liquidity score (0-40): 10,000+ daily volume -> 0 risk; <= 10 -> ~30-40 risk
   const logVol = Math.log10(Math.max(dailyVolume, 1));
   const liquidityRisk = clamp(((4 - logVol) / 3) * 40, 0, 40);
 
-  // 2. Price stability score (0-35): 0% deviation -> 0 risk; 20%+ -> 35 risk
+  // 2. Price stability score (0-35): 0% deviation -> 0 risk; 20%+ or missing baseline -> 35 risk
   const stabilityRisk = missingBaseline
-    ? 28
+    ? 35
     : clamp((priceDeviation / 0.2) * 35, 0, 35);
 
   // 3. Trade freshness score (0-15): <= 5m -> 0 risk; >= 60m -> 15 risk
   const ageRisk = clamp(((lastTradeAgeMinutes - 5) / 55) * 15, 0, 15);
 
-  // 4. Spread / balance penalty (0-10)
+  // 4. Spread / balance / unknown-limit penalties
   const roiPenalty = roi > 12 ? clamp(((roi - 12) / 18) * 6, 0, 6) : 0;
   const sidePenalty = isOneSided ? 4 : 0;
+  const unknownLimitPenalty = unknownLimit ? 12 : 0;
 
   const riskScore = Math.round(
-    clamp(liquidityRisk + stabilityRisk + ageRisk + roiPenalty + sidePenalty, 0, 100),
+    clamp(
+      liquidityRisk +
+        stabilityRisk +
+        ageRisk +
+        roiPenalty +
+        sidePenalty +
+        unknownLimitPenalty,
+      0,
+      100,
+    ),
   );
 
   const riskLevel: RiskLevel =
@@ -219,7 +267,13 @@ export const evaluateMarketOpportunities = (input: {
   for (const meta of input.mapping) {
     const key = String(meta.id);
     const live = input.latest[key];
-    if (!live || live.high === null || live.low === null) {
+    if (
+      !live ||
+      typeof live.high !== "number" ||
+      typeof live.low !== "number" ||
+      !Number.isFinite(live.high) ||
+      !Number.isFinite(live.low)
+    ) {
       continue;
     }
 
@@ -236,9 +290,21 @@ export const evaluateMarketOpportunities = (input: {
       continue;
     }
 
-    const highTime = live.highTime ?? 0;
-    const lowTime = live.lowTime ?? 0;
-    if (highTime <= 0 || lowTime <= 0) {
+    const roi = (margin / buyPrice) * 100;
+    if (buyPrice >= ROI_CAP_MIN_BUY_PRICE && roi > RELAXED_THRESHOLDS.maxRoi) {
+      continue;
+    }
+
+    const highTime = live.highTime;
+    const lowTime = live.lowTime;
+    if (
+      typeof highTime !== "number" ||
+      typeof lowTime !== "number" ||
+      !Number.isFinite(highTime) ||
+      !Number.isFinite(lowTime) ||
+      highTime <= 0 ||
+      lowTime <= 0
+    ) {
       continue;
     }
 
@@ -253,42 +319,55 @@ export const evaluateMarketOpportunities = (input: {
     const hourly = input.oneHour[key];
     const daily = input.twentyFourHour[key];
 
-    const hourlyHighVol = hourly?.highPriceVolume ?? 0;
-    const hourlyLowVol = hourly?.lowPriceVolume ?? 0;
+    const hourlyHighVol = isPositiveFinite(hourly?.highPriceVolume) ? hourly.highPriceVolume : 0;
+    const hourlyLowVol = isPositiveFinite(hourly?.lowPriceVolume) ? hourly.lowPriceVolume : 0;
     const hourlyVolume = hourlyHighVol + hourlyLowVol;
 
-    const dailyHighVol = daily?.highPriceVolume ?? 0;
-    const dailyLowVol = daily?.lowPriceVolume ?? 0;
-    const volume = dailyHighVol + dailyLowVol || hourlyVolume * 24;
+    const dailyHighVol = isPositiveFinite(daily?.highPriceVolume) ? daily.highPriceVolume : 0;
+    const dailyLowVol = isPositiveFinite(daily?.lowPriceVolume) ? daily.lowPriceVolume : 0;
+    const dailyTotal = dailyHighVol + dailyLowVol;
+    const volume = dailyTotal > 0 ? dailyTotal : hourlyVolume * 24;
 
     if (volume < RELAXED_THRESHOLDS.minDailyVolume) {
       continue;
     }
 
-    const hourlyDeviation = computeDeviation(sellPrice, buyPrice, hourly);
-    const dailyDeviation = computeDeviation(sellPrice, buyPrice, daily);
-    const rawDeviation = hourlyDeviation ?? dailyDeviation;
-    const missingBaseline = rawDeviation === null;
+    const {
+      deviation: rawDeviation,
+      usedDailyFallback,
+      missingBaseline,
+    } = computeDeviation(sellPrice, buyPrice, hourly, daily);
     const priceDeviation = rawDeviation ?? 0.35;
 
     if (priceDeviation > RELAXED_THRESHOLDS.maxPriceDeviation) {
       continue;
     }
 
-    const minRequiredSide = Math.max(
-      STRICT_THRESHOLDS.minSideVolume,
-      Math.floor(volume * STRICT_THRESHOLDS.minSideRatio),
-    );
-    const isOneSided =
-      daily !== undefined
-        ? Math.min(dailyHighVol, dailyLowVol) < minRequiredSide
-        : Math.min(hourlyHighVol, hourlyLowVol) < 1;
+    const windowHighVol = dailyTotal > 0 ? dailyHighVol : hourlyHighVol;
+    const windowLowVol = dailyTotal > 0 ? dailyLowVol : hourlyLowVol;
+    const windowTotal = dailyTotal > 0 ? dailyTotal : hourlyVolume;
+    const minRequiredSide =
+      dailyTotal > 0
+        ? Math.max(
+            STRICT_THRESHOLDS.minSideVolume,
+            Math.floor(windowTotal * STRICT_THRESHOLDS.minSideRatio),
+          )
+        : Math.max(1, Math.ceil(windowTotal * STRICT_THRESHOLDS.minSideRatio));
+    const isOneSided = Math.min(windowHighVol, windowLowVol) < minRequiredSide;
 
-    const buyLimit = meta.limit && meta.limit > 0 ? meta.limit : 0;
-    const est4hVolume = Math.max(1, Math.floor(volume / 6));
-    const effectiveQuantity = buyLimit > 0 ? Math.min(buyLimit, est4hVolume) : est4hVolume;
+    const buyLimit = isPositiveFinite(meta.limit) ? meta.limit : 0;
+    const completedDailyFlips =
+      dailyTotal > 0
+        ? Math.min(dailyHighVol, dailyLowVol)
+        : Math.min(hourlyHighVol, hourlyLowVol) * 24;
+    const est4hVolume = Math.max(1, Math.floor(completedDailyFlips / 6));
+    const effectiveQuantity =
+      buyLimit > 0
+        ? Math.min(buyLimit, est4hVolume)
+        : Math.min(est4hVolume, UNKNOWN_LIMIT_CAP);
     const est4hProfit = margin * effectiveQuantity;
-    const roi = (margin / buyPrice) * 100;
+    const isExtremeSpread =
+      buyPrice >= ROI_CAP_MIN_BUY_PRICE && roi > STRICT_THRESHOLDS.maxStrictRoi;
 
     const flags: string[] = [];
     if (lastTradeAgeMinutes > STRICT_THRESHOLDS.maxAgeMinutes) {
@@ -299,8 +378,14 @@ export const evaluateMarketOpportunities = (input: {
     }
     if (missingBaseline) {
       flags.push("No 1h baseline");
-    } else if (priceDeviation > STRICT_THRESHOLDS.maxPriceDeviation) {
+    } else if (usedDailyFallback) {
+      flags.push("24h baseline");
+    }
+    if (rawDeviation !== null && rawDeviation > STRICT_THRESHOLDS.maxPriceDeviation) {
       flags.push("Price spike");
+    }
+    if (isExtremeSpread) {
+      flags.push("Extreme spread");
     }
     if (isOneSided) {
       flags.push("One-sided flow");
@@ -313,8 +398,11 @@ export const evaluateMarketOpportunities = (input: {
       lastTradeAgeMinutes <= STRICT_THRESHOLDS.maxAgeMinutes &&
       volume >= STRICT_THRESHOLDS.minDailyVolume &&
       !missingBaseline &&
+      !usedDailyFallback &&
       priceDeviation <= STRICT_THRESHOLDS.maxPriceDeviation &&
-      !isOneSided;
+      !isExtremeSpread &&
+      !isOneSided &&
+      buyLimit > 0;
 
     const { riskScore, riskLevel } = computeRiskScore({
       dailyVolume: volume,
@@ -323,6 +411,7 @@ export const evaluateMarketOpportunities = (input: {
       roi,
       isOneSided,
       missingBaseline,
+      unknownLimit: buyLimit === 0,
     });
 
     opportunities.push({
@@ -356,27 +445,60 @@ export const evaluateMarketOpportunities = (input: {
 
 export const evaluateDatabaseFallback = (
   rows: DatabaseFallbackItem[],
+  nowMs: number = Date.now(),
 ): FlipOpportunity[] => {
-  const opportunities = rows.map((row) => {
+  const opportunities: FlipOpportunity[] = [];
+
+  for (const row of rows) {
+    if (
+      typeof row.buyPrice !== "number" ||
+      typeof row.sellPrice !== "number" ||
+      !Number.isFinite(row.buyPrice) ||
+      !Number.isFinite(row.sellPrice) ||
+      row.buyPrice <= 0 ||
+      row.sellPrice <= row.buyPrice
+    ) {
+      continue;
+    }
+
     const tax = calculateGeTax(row.sellPrice, row.id);
     const afterTaxSell = row.sellPrice - tax;
     const margin = afterTaxSell - row.buyPrice;
-    const roi = row.buyPrice > 0 ? (margin / row.buyPrice) * 100 : 0;
-    const buyLimit = row.buyLimit > 0 ? row.buyLimit : 0;
-    const est4hVolume = Math.max(1, Math.floor(row.volume / 6));
-    const effectiveQuantity = buyLimit > 0 ? Math.min(buyLimit, est4hVolume) : est4hVolume;
+    if (margin <= 0) {
+      continue;
+    }
+
+    const roi = (margin / row.buyPrice) * 100;
+    const volume = isPositiveFinite(row.volume) ? row.volume : 0;
+    const buyLimit = isPositiveFinite(row.buyLimit) ? row.buyLimit : 0;
+    const est4hVolume = Math.max(1, Math.floor(volume / 12));
+    const effectiveQuantity =
+      buyLimit > 0
+        ? Math.min(buyLimit, est4hVolume)
+        : Math.min(est4hVolume, UNKNOWN_LIMIT_CAP);
     const est4hProfit = margin * effectiveQuantity;
 
+    const updatedAtMs = row.updatedAt.getTime();
+    const lastTradeAgeMinutes = Number.isFinite(updatedAtMs)
+      ? Math.max(0, Math.round((nowMs - updatedAtMs) / 60_000))
+      : STRICT_THRESHOLDS.maxAgeMinutes;
+
     const { riskScore, riskLevel } = computeRiskScore({
-      dailyVolume: row.volume,
+      dailyVolume: volume,
       priceDeviation: 0.05,
-      lastTradeAgeMinutes: 60,
-      roi: Math.max(0, roi),
+      lastTradeAgeMinutes,
+      roi,
       isOneSided: false,
       missingBaseline: false,
+      unknownLimit: buyLimit === 0,
     });
 
-    return {
+    const flags = ["Cached snapshot"];
+    if (buyLimit === 0) {
+      flags.push("Unknown limit");
+    }
+
+    opportunities.push({
       id: row.id,
       name: row.name,
       members: row.members,
@@ -387,20 +509,20 @@ export const evaluateDatabaseFallback = (
       margin,
       roi,
       buyLimit,
-      volume: row.volume,
-      hourlyVolume: Math.round(row.volume / 24),
+      volume,
+      hourlyVolume: Math.round(volume / 24),
       est4hVolume,
       effectiveQuantity,
       est4hProfit,
       priceDeviation: 0,
-      lastTradeAgeMinutes: 0,
+      lastTradeAgeMinutes,
       riskScore,
       riskLevel,
-      isStrictPass: margin > 0,
-      flags: ["Cached snapshot"],
+      isStrictPass: buyLimit > 0,
+      flags,
       updatedAt: row.updatedAt.toISOString(),
-    };
-  });
+    });
+  }
 
   return sortOpportunities(opportunities, "profit", null);
 };

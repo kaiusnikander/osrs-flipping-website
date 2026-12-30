@@ -8,6 +8,8 @@ import {
   getBudgetAdjustedMetrics,
   MAX_GE_TAX,
   sortOpportunities,
+  STRICT_THRESHOLDS,
+  UNKNOWN_LIMIT_CAP,
   type WikiLatestEntry,
   type WikiMappingItem,
   type WikiWindowEntry,
@@ -144,16 +146,19 @@ describe("evaluateMarketOpportunities", () => {
     expect(whip.isStrictPass).toBe(true);
     expect(whip.tax).toBe(42_000);
     expect(whip.margin).toBe(58_000);
-    // 24h volume = 1740 -> est4hVolume = 290; buyLimit = 70 -> effectiveQty = 70
+    // completedDailyFlips = min(900, 840) = 840 -> est4hVolume = 140; buyLimit = 70 -> effectiveQty = 70
+    expect(whip.est4hVolume).toBe(140);
     expect(whip.effectiveQuantity).toBe(70);
     expect(whip.est4hProfit).toBe(58_000 * 70);
 
     const bar = byId.get(2363)!;
     expect(bar.isStrictPass).toBe(true);
     expect(bar.members).toBe(false);
-    // 24h volume = 30,000 -> est4hVolume = 5,000 < buyLimit 10,000 -> capped at 5,000
-    expect(bar.effectiveQuantity).toBe(5_000);
-    expect(bar.est4hProfit).toBe(258 * 5_000);
+    // 24h volume = 30,000; completedDailyFlips = min(15,000, 15,000) = 15,000 -> est4hVolume = 2,500
+    expect(bar.volume).toBe(30_000);
+    expect(bar.est4hVolume).toBe(2_500);
+    expect(bar.effectiveQuantity).toBe(2_500);
+    expect(bar.est4hProfit).toBe(258 * 2_500);
 
     // Risky items fail strict checks with explicit flags
     expect(byId.get(9991)?.isStrictPass).toBe(false);
@@ -167,6 +172,212 @@ describe("evaluateMarketOpportunities", () => {
 
     expect(byId.get(9995)?.isStrictPass).toBe(false);
     expect(byId.get(9995)?.flags).toContain("One-sided flow");
+  });
+
+  it("caps unknown buyLimit items at UNKNOWN_LIMIT_CAP, penalizes risk, and fails strict mode", () => {
+    const baseMeta: WikiMappingItem[] = [
+      { id: 30750, name: "Oathplate helm", members: true },
+      { id: 30751, name: "Known limit helm", members: true, limit: 70 },
+    ];
+    const sharedLatest: WikiLatestEntry = {
+      low: 72_500_000,
+      lowTime: NOW_SEC - 120,
+      high: 74_700_000,
+      highTime: NOW_SEC - 120,
+    };
+    const sharedWindow: WikiWindowEntry = {
+      avgHighPrice: 74_650_000,
+      highPriceVolume: 600,
+      avgLowPrice: 72_550_000,
+      lowPriceVolume: 600,
+    };
+
+    const results = evaluateMarketOpportunities({
+      mapping: baseMeta,
+      latest: { "30750": sharedLatest, "30751": sharedLatest },
+      oneHour: { "30750": sharedWindow, "30751": sharedWindow },
+      twentyFourHour: { "30750": sharedWindow, "30751": sharedWindow },
+      nowMs: NOW_MS,
+    });
+
+    const unknown = results.find((item) => item.id === 30750)!;
+    const known = results.find((item) => item.id === 30751)!;
+
+    expect(unknown.buyLimit).toBe(0);
+    expect(unknown.isStrictPass).toBe(false);
+    expect(unknown.flags).toContain("Unknown limit");
+    expect(unknown.est4hVolume).toBe(100);
+    expect(unknown.effectiveQuantity).toBe(UNKNOWN_LIMIT_CAP);
+    expect(unknown.est4hProfit).toBe(unknown.margin * UNKNOWN_LIMIT_CAP);
+    expect(unknown.riskScore).toBe(known.riskScore + 12);
+    expect(known.isStrictPass).toBe(true);
+  });
+
+  it("computes est4hVolume from completed two-sided flips rather than combined volume", () => {
+    const results = evaluateMarketOpportunities({
+      mapping: [
+        { id: 5001, name: "Imbalanced daily item", members: true, limit: 1000 },
+        { id: 5002, name: "Hourly-only item", members: true, limit: 1000 },
+      ],
+      latest: {
+        "5001": { low: 10_000, lowTime: NOW_SEC - 60, high: 10_500, highTime: NOW_SEC - 60 },
+        "5002": { low: 10_000, lowTime: NOW_SEC - 60, high: 10_500, highTime: NOW_SEC - 60 },
+      },
+      oneHour: {
+        "5001": { avgHighPrice: 10_500, highPriceVolume: 50, avgLowPrice: 10_000, lowPriceVolume: 10 },
+        "5002": { avgHighPrice: 10_500, highPriceVolume: 40, avgLowPrice: 10_000, lowPriceVolume: 10 },
+      },
+      twentyFourHour: {
+        "5001": { avgHighPrice: 10_500, highPriceVolume: 1_200, avgLowPrice: 10_000, lowPriceVolume: 120 },
+      },
+      nowMs: NOW_MS,
+    });
+
+    const dailyItem = results.find((item) => item.id === 5001)!;
+    expect(dailyItem.volume).toBe(1_320);
+    // min(1200, 120) / 6 = 20 (NOT 1320 / 6 = 220)
+    expect(dailyItem.est4hVolume).toBe(20);
+    expect(dailyItem.effectiveQuantity).toBe(20);
+
+    const hourlyItem = results.find((item) => item.id === 5002)!;
+    expect(hourlyItem.volume).toBe(50 * 24);
+    // min(40, 10) * 24 / 6 = 40
+    expect(hourlyItem.est4hVolume).toBe(40);
+    expect(hourlyItem.effectiveQuantity).toBe(40);
+  });
+
+  it("enforces strict 25% and relaxed 100% ROI caps for items >= 500 gp while exempting cheap items", () => {
+    const results = evaluateMarketOpportunities({
+      mapping: [
+        { id: 11820, name: "Godsword shard 2", members: true, limit: 11_000 },
+        { id: 21117, name: "Opal bracelet", members: true, limit: 10_000 },
+        { id: 314, name: "Feather", members: false, limit: 30_000 },
+      ],
+      latest: {
+        // 218.87% ROI at >= 500 gp -> rejected even in relaxed mode
+        "11820": { low: 153_668, lowTime: NOW_SEC - 60, high: 500_000, highTime: NOW_SEC - 60 },
+        // ~37.2% ROI at >= 500 gp -> fails strict with "Extreme spread", kept in relaxed
+        "21117": { low: 1_000, lowTime: NOW_SEC - 60, high: 1_400, highTime: NOW_SEC - 60 },
+        // 150% ROI at < 500 gp -> allowed in strict mode
+        "314": { low: 20, lowTime: NOW_SEC - 60, high: 50, highTime: NOW_SEC - 60 },
+      },
+      oneHour: {
+        "11820": { avgHighPrice: 495_000, highPriceVolume: 20, avgLowPrice: 155_000, lowPriceVolume: 20 },
+        "21117": { avgHighPrice: 1_390, highPriceVolume: 40, avgLowPrice: 1_010, lowPriceVolume: 40 },
+        "314": { avgHighPrice: 50, highPriceVolume: 500, avgLowPrice: 20, lowPriceVolume: 500 },
+      },
+      twentyFourHour: {
+        "11820": { avgHighPrice: 490_000, highPriceVolume: 200, avgLowPrice: 155_000, lowPriceVolume: 200 },
+        "21117": { avgHighPrice: 1_380, highPriceVolume: 500, avgLowPrice: 1_000, lowPriceVolume: 500 },
+        "314": { avgHighPrice: 50, highPriceVolume: 5_000, avgLowPrice: 20, lowPriceVolume: 5_000 },
+      },
+      nowMs: NOW_MS,
+    });
+
+    expect(results.find((item) => item.id === 11820)).toBeUndefined();
+
+    const extreme = results.find((item) => item.id === 21117)!;
+    expect(extreme.roi).toBeGreaterThan(STRICT_THRESHOLDS.maxStrictRoi);
+    expect(extreme.isStrictPass).toBe(false);
+    expect(extreme.flags).toContain("Extreme spread");
+
+    const cheap = results.find((item) => item.id === 314)!;
+    expect(cheap.roi).toBeGreaterThan(100);
+    expect(cheap.isStrictPass).toBe(true);
+    expect(cheap.flags).not.toContain("Extreme spread");
+  });
+
+  it("checks both sides independently in computeDeviation and flags 24h fallback or missing baseline", () => {
+    const results = evaluateMarketOpportunities({
+      mapping: [
+        { id: 6001, name: "Partial 1h with low spike", members: true, limit: 100 },
+        { id: 6002, name: "Full 24h fallback only", members: true, limit: 100 },
+        { id: 6003, name: "No baseline at all", members: true, limit: 100 },
+      ],
+      latest: {
+        // High matches 1h avg; low is 40% below 24h avg (hourly avgLowPrice is null)
+        "6001": { low: 6_000, lowTime: NOW_SEC - 60, high: 10_500, highTime: NOW_SEC - 60 },
+        // Hourly missing completely, daily matches cleanly
+        "6002": { low: 10_000, lowTime: NOW_SEC - 60, high: 10_500, highTime: NOW_SEC - 60 },
+        // Neither hourly nor daily averages present
+        "6003": { low: 10_000, lowTime: NOW_SEC - 60, high: 10_500, highTime: NOW_SEC - 60 },
+      },
+      oneHour: {
+        "6001": { avgHighPrice: 10_500, highPriceVolume: 20, avgLowPrice: null, lowPriceVolume: 20 },
+        "6003": { avgHighPrice: null, highPriceVolume: 20, avgLowPrice: null, lowPriceVolume: 20 },
+      },
+      twentyFourHour: {
+        "6001": { avgHighPrice: 10_500, highPriceVolume: 200, avgLowPrice: 10_000, lowPriceVolume: 200 },
+        "6002": { avgHighPrice: 10_450, highPriceVolume: 200, avgLowPrice: 10_050, lowPriceVolume: 200 },
+        "6003": { avgHighPrice: null, highPriceVolume: 200, avgLowPrice: null, lowPriceVolume: 200 },
+      },
+      nowMs: NOW_MS,
+    });
+
+    const partial = results.find((item) => item.id === 6001)!;
+    expect(partial.priceDeviation).toBeCloseTo(0.4, 5);
+    expect(partial.isStrictPass).toBe(false);
+    expect(partial.flags).toContain("24h baseline");
+    expect(partial.flags).toContain("Price spike");
+
+    const fallback24h = results.find((item) => item.id === 6002)!;
+    expect(fallback24h.priceDeviation).toBeLessThan(0.05);
+    expect(fallback24h.isStrictPass).toBe(false);
+    expect(fallback24h.flags).toContain("24h baseline");
+
+    const missing = results.find((item) => item.id === 6003)!;
+    expect(missing.isStrictPass).toBe(false);
+    expect(missing.flags).toContain("No 1h baseline");
+  });
+
+  it("handles Number.isFinite guards, consistent hourly/daily isOneSided checks, and Bond tax exemption", () => {
+    const results = evaluateMarketOpportunities({
+      mapping: [
+        { id: 7001, name: "NaN price item", members: true, limit: 100 },
+        { id: 7002, name: "Infinity time item", members: true, limit: 100 },
+        { id: 7003, name: "Hourly one-sided item", members: true, limit: 100 },
+        { id: 7004, name: "Zero daily active hourly", members: true, limit: 100 },
+        { id: 13190, name: "Old school bond", members: false, limit: 100 },
+      ],
+      latest: {
+        "7001": { low: Number.NaN, lowTime: NOW_SEC - 60, high: 10_000, highTime: NOW_SEC - 60 },
+        "7002": { low: 10_000, lowTime: Number.POSITIVE_INFINITY, high: 10_500, highTime: NOW_SEC - 60 },
+        "7003": { low: 10_000, lowTime: NOW_SEC - 60, high: 10_500, highTime: NOW_SEC - 60 },
+        "7004": { low: 10_000, lowTime: NOW_SEC - 60, high: 10_500, highTime: NOW_SEC - 60 },
+        "13190": { low: 14_000_000, lowTime: NOW_SEC - 60, high: 14_200_000, highTime: NOW_SEC - 60 },
+      },
+      oneHour: {
+        "7001": { avgHighPrice: 10_000, highPriceVolume: 50, avgLowPrice: 9_000, lowPriceVolume: 50 },
+        "7002": { avgHighPrice: 10_500, highPriceVolume: 50, avgLowPrice: 10_000, lowPriceVolume: 50 },
+        "7003": { avgHighPrice: 10_500, highPriceVolume: 100, avgLowPrice: 10_000, lowPriceVolume: 1 },
+        "7004": { avgHighPrice: 10_500, highPriceVolume: 10, avgLowPrice: 10_000, lowPriceVolume: 10 },
+        "13190": { avgHighPrice: 14_190_000, highPriceVolume: 100, avgLowPrice: 14_010_000, lowPriceVolume: 100 },
+      },
+      twentyFourHour: {
+        "7004": { avgHighPrice: 10_500, highPriceVolume: 0, avgLowPrice: 10_000, lowPriceVolume: 0 },
+        "13190": { avgHighPrice: 14_180_000, highPriceVolume: 1_500, avgLowPrice: 14_000_000, lowPriceVolume: 1_500 },
+      },
+      nowMs: NOW_MS,
+    });
+
+    expect(results.find((item) => item.id === 7001)).toBeUndefined();
+    expect(results.find((item) => item.id === 7002)).toBeUndefined();
+
+    // 100:1 hourly ratio must be caught as one-sided when daily is missing
+    const hourlyOneSided = results.find((item) => item.id === 7003)!;
+    expect(hourlyOneSided.isStrictPass).toBe(false);
+    expect(hourlyOneSided.flags).toContain("One-sided flow");
+
+    // Zero daily volume with balanced hourly flow must NOT be marked one-sided
+    const zeroDaily = results.find((item) => item.id === 7004)!;
+    expect(zeroDaily.flags).not.toContain("One-sided flow");
+    expect(zeroDaily.isStrictPass).toBe(true);
+
+    // Bond pays 0 GE tax
+    const bond = results.find((item) => item.id === 13190)!;
+    expect(bond.tax).toBe(0);
+    expect(bond.margin).toBe(200_000);
+    expect(bond.isStrictPass).toBe(true);
   });
 
   it("caps 4h profit realistically when a cash budget is set", () => {
@@ -239,7 +450,6 @@ describe("evaluateMarketOpportunities", () => {
     const strict = results.filter((i) => i.isStrictPass);
 
     expect(sortOpportunities(strict, "profit", null)[0].id).toBe(4151);
-    // With a 10M budget, Runite bar (~862 bars * 258 = 222k) vs Whip (5 * 58k = 290k) -> whip still leads
     // With a 3M budget, Runite bar (258 * 258 = 66.5k) vs Whip (1 * 58k = 58k) -> bar leads!
     expect(sortOpportunities(strict, "profit", 3_000_000)[0].id).toBe(2363);
     expect(sortOpportunities(strict, "volume", null)[0].id).toBe(2363);
@@ -272,28 +482,132 @@ describe("computeRiskScore", () => {
     expect(risky.riskLevel).toBe("high");
     expect(risky.riskScore).toBeGreaterThan(70);
   });
+
+  it("scores missingBaseline at full 35 stability risk (never safer than a 17% deviation) and adds +12 for unknownLimit", () => {
+    const dev17 = computeRiskScore({
+      dailyVolume: 10_000,
+      priceDeviation: 0.17,
+      lastTradeAgeMinutes: 5,
+      roi: 2,
+      isOneSided: false,
+      missingBaseline: false,
+    });
+    const missing = computeRiskScore({
+      dailyVolume: 10_000,
+      priceDeviation: 0.17,
+      lastTradeAgeMinutes: 5,
+      roi: 2,
+      isOneSided: false,
+      missingBaseline: true,
+    });
+    expect(missing.riskScore).toBe(35);
+    expect(missing.riskScore).toBeGreaterThan(dev17.riskScore);
+
+    const withUnknownLimit = computeRiskScore({
+      dailyVolume: 10_000,
+      priceDeviation: 0.04,
+      lastTradeAgeMinutes: 5,
+      roi: 2,
+      isOneSided: false,
+      missingBaseline: false,
+      unknownLimit: true,
+    });
+    const withKnownLimit = computeRiskScore({
+      dailyVolume: 10_000,
+      priceDeviation: 0.04,
+      lastTradeAgeMinutes: 5,
+      roi: 2,
+      isOneSided: false,
+      missingBaseline: false,
+      unknownLimit: false,
+    });
+    expect(withUnknownLimit.riskScore).toBe(withKnownLimit.riskScore + 12);
+  });
 });
 
 describe("evaluateDatabaseFallback", () => {
-  it("computes consistent post-tax margins and 4h profit from SQLite rows", () => {
-    const fallback = evaluateDatabaseFallback([
-      {
-        id: 2363,
-        name: "Runite bar",
-        buyPrice: 11_600,
-        sellPrice: 12_100,
-        volume: 12_870,
-        buyLimit: 10_000,
-        members: false,
-        updatedAt: new Date(NOW_MS),
-      },
-    ]);
+  it("computes consistent post-tax margins, two-sided 4h volume (/12), and real snapshot age", () => {
+    const freshAgeMs = 10 * 60_000; // 10 min ago
+    const staleAgeMs = 120 * 60_000; // 2 hours ago
 
-    expect(fallback).toHaveLength(1);
-    expect(fallback[0].tax).toBe(242);
-    expect(fallback[0].margin).toBe(258);
-    expect(fallback[0].buyLimit).toBe(10_000);
-    expect(fallback[0].members).toBe(false);
-    expect(fallback[0].flags).toContain("Cached snapshot");
+    const fallback = evaluateDatabaseFallback(
+      [
+        {
+          id: 2363,
+          name: "Runite bar",
+          buyPrice: 11_600,
+          sellPrice: 12_100,
+          volume: 12_870,
+          buyLimit: 10_000,
+          members: false,
+          updatedAt: new Date(NOW_MS - freshAgeMs),
+        },
+        {
+          id: 2364,
+          name: "Stale Runite bar",
+          buyPrice: 11_600,
+          sellPrice: 12_100,
+          volume: 12_870,
+          buyLimit: 10_000,
+          members: false,
+          updatedAt: new Date(NOW_MS - staleAgeMs),
+        },
+        // Negative post-tax margin (must be filtered out)
+        {
+          id: 4151,
+          name: "Loss whip",
+          buyPrice: 2_400_000,
+          sellPrice: 2_435_000,
+          volume: 1_842,
+          buyLimit: 70,
+          members: true,
+          updatedAt: new Date(NOW_MS),
+        },
+        // Inverted prices (must be filtered out)
+        {
+          id: 4152,
+          name: "Inverted item",
+          buyPrice: 50_000,
+          sellPrice: 40_000,
+          volume: 500,
+          buyLimit: 70,
+          members: true,
+          updatedAt: new Date(NOW_MS),
+        },
+        // Unknown buy limit (capped at UNKNOWN_LIMIT_CAP and fails strict)
+        {
+          id: 4153,
+          name: "Unknown limit fallback",
+          buyPrice: 10_000,
+          sellPrice: 10_600,
+          volume: 1_200,
+          buyLimit: 0,
+          members: true,
+          updatedAt: new Date(NOW_MS - freshAgeMs),
+        },
+      ],
+      NOW_MS,
+    );
+
+    expect(fallback.map((item) => item.id).sort((a, b) => a - b)).toEqual([2363, 2364, 4153]);
+
+    const fresh = fallback.find((item) => item.id === 2363)!;
+    const stale = fallback.find((item) => item.id === 2364)!;
+    const unknown = fallback.find((item) => item.id === 4153)!;
+
+    expect(fresh.tax).toBe(242);
+    expect(fresh.margin).toBe(258);
+    expect(fresh.est4hVolume).toBe(Math.floor(12_870 / 12));
+    expect(fresh.effectiveQuantity).toBe(Math.floor(12_870 / 12));
+    expect(fresh.lastTradeAgeMinutes).toBe(10);
+    expect(fresh.flags).toContain("Cached snapshot");
+    expect(fresh.isStrictPass).toBe(true);
+
+    expect(stale.lastTradeAgeMinutes).toBe(120);
+    expect(stale.riskScore).toBeGreaterThan(fresh.riskScore);
+
+    expect(unknown.effectiveQuantity).toBe(UNKNOWN_LIMIT_CAP);
+    expect(unknown.isStrictPass).toBe(false);
+    expect(unknown.flags).toContain("Unknown limit");
   });
 });
